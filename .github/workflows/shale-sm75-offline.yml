@@ -1,0 +1,170 @@
+name: Shale CUDA 13 sm_75 offline bundle
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/shale-sm75-offline.yml'
+      - 'engine/**'
+      - 'terminal/requirements.txt'
+      - 'terminal/data/**'
+      - 'terminal/serve/**'
+      - 'terminal/strata_control/**'
+      - 'terminal/tools/**'
+      - 'terminal/strata_cli/**'
+      - 'presets/rtx2080ti-22gb-mod.json'
+      - 'tools/build_draft_vocab.py'
+      - 'tools/collect_offline_libs.py'
+      - 'tools/prepare_qwen4_draft_vocab.sh'
+      - 'tools/run_qwen4_cli.sh'
+      - 'tools/run_qwen4_server.sh'
+      - 'tools/test_prepare_qwen4_draft_vocab.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: shale-sm75-offline-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    container:
+      image: nvidia/cuda:13.0.0-devel-ubuntu24.04
+    steps:
+      - name: Install build and packaging tools
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            binutils ca-certificates cmake g++ gcc git gzip ninja-build \
+            python3.12 python3.12-dev python3-pip tar
+
+      - name: Check out Shale source
+        uses: actions/checkout@v4
+
+      - name: Configure CUDA 13 for Turing and legacy E5 CPUs
+        run: |
+          cmake -S engine -B build-sm75 -G Ninja \
+            -DSTRATA_ENABLE_CUDA=ON \
+            -DSTRATA_NATIVE_EXPERTS=ON \
+            -DSTRATA_BUILD_TESTS=OFF \
+            -DSTRATA_ISA_FLOOR=avx \
+            -DSTRATA_GEOMETRY=flash_next \
+            -DCMAKE_CUDA_ARCHITECTURES=75-real \
+            -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build strata-poly
+        run: cmake --build build-sm75 --target strata-poly --parallel 2
+
+      - name: Assemble relocatable offline runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$GITHUB_WORKSPACE/shale-sm75-ubuntu24.04-cuda13-offline"
+          rm -rf "$out"
+          mkdir -p "$out"/{engine,lib,python/bin,python/lib,python-packages,terminal,tools,presets,model-data}
+
+          install -m 755 build-sm75/strata-poly "$out/engine/strata-poly"
+          install -m 755 tools/prepare_qwen4_draft_vocab.sh "$out/tools/prepare_qwen4_draft_vocab.sh"
+          install -m 755 tools/run_qwen4_cli.sh "$out/tools/run_qwen4_cli.sh"
+          install -m 755 tools/run_qwen4_server.sh "$out/tools/run_qwen4_server.sh"
+          install -m 644 tools/build_draft_vocab.py "$out/tools/build_draft_vocab.py"
+          install -m 644 tools/collect_offline_libs.py "$out/tools/collect_offline_libs.py"
+          install -m 644 tools/test_prepare_qwen4_draft_vocab.py "$out/tools/test_prepare_qwen4_draft_vocab.py"
+          cp -a terminal/tools "$out/terminal/tools"
+          cp -a terminal/strata_cli "$out/terminal/strata_cli"
+          cp -a terminal/serve "$out/terminal/serve"
+          cp -a terminal/strata_control "$out/terminal/strata_control"
+          cp -a terminal/data "$out/terminal/data"
+          install -m 644 presets/rtx2080ti-22gb-mod.json "$out/presets/rtx2080ti-22gb-mod.json"
+          install -m 644 LICENSE "$out/LICENSE"
+
+          # A relocatable Python 3.12 runtime; Ubuntu 24.04 remains the system-library baseline.
+          install -m 755 /usr/bin/python3.12 "$out/python/bin/python3.12"
+          cp -a /usr/lib/python3.12 "$out/python/lib/python3.12"
+          install -m 644 /usr/lib/x86_64-linux-gnu/libpython3.12.so.1.0 "$out/python/lib/libpython3.12.so.1.0"
+          python3.12 -m pip install --disable-pip-version-check --no-cache-dir \
+            --target "$out/python-packages" -r terminal/requirements.txt
+
+          # CUDA user-space libraries travel with the bundle. The kernel driver and libcuda.so.1 do not.
+          binary_args=(--binary "$out/engine/strata-poly" \
+            --binary "$out/python/bin/python3.12" \
+            --binary "$out/python/lib/libpython3.12.so.1.0")
+          while IFS= read -r -d '' extension; do
+            binary_args+=(--binary "$extension")
+          done < <(find "$out/python-packages" -type f \( -name '*.so' -o -name '*.so.*' \) -print0)
+          python3.12 tools/collect_offline_libs.py \
+            --search /usr/local/cuda/lib64 \
+            --out "$out/lib" \
+            "${binary_args[@]}" \
+            --also 'libcudart.so.13*' \
+            --also 'libcublas.so.13*' \
+            --also 'libcublasLt.so.13*' \
+            --also 'libnvrtc.so.13*' \
+            --also 'libnvJitLink.so.13*'
+
+          # Relocation check using only the staged interpreter and package files.
+          export PYTHONHOME="$out/python"
+          export PYTHONPATH="$out/python-packages:$out/terminal:$out/terminal/tools"
+          export LD_LIBRARY_PATH="$out/lib:$out/python/lib"
+          export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+          export PYTHONHASHSEED=0
+          "$out/python/bin/python3.12" -c \
+            'import regex, numpy, PIL, serve.server, strata_control.procs, strata_cli.client, strata_tokenizer; print("offline Python imports: PASS")'
+          "$out/tools/prepare_qwen4_draft_vocab.sh" --help
+          "$out/python/bin/python3.12" "$out/tools/test_prepare_qwen4_draft_vocab.py" "$out"
+          rm -f "$out/model-data/synthetic-qwen4.gguf" "$out/model-data/synthetic-qwen4-draft.bin"
+          rm -rf "$out/model-data/tokenizer"
+          "$out/python/bin/python3.12" -m serve.server --help >/dev/null
+
+          cat > "$out/BUILD_INFO.txt" <<EOF
+          Source repository: $GITHUB_REPOSITORY
+          Source revision: $(git rev-parse HEAD)
+          Engine: strata-poly (CUDA 13.0, sm_75)
+          Host baseline: Ubuntu 24.04 x86_64, AVX host floor
+          NVIDIA driver: supplied by target host; 580.65 or newer required
+          Model weights: not included; use the local Qwen4 GSQ-RCO IQ3_S GGUF shards
+          Draft vocabulary: generate from the local IQ3_S first shard with tools/prepare_qwen4_draft_vocab.sh
+          EOF
+
+          cat > "$out/README.txt" <<'EOF'
+          Shale CUDA 13 sm_75 offline runtime
+
+          Target: Ubuntu 24.04 x86_64, NVIDIA Turing (sm_75). Install NVIDIA driver 580.65 or newer.
+          The model and its second PLE/ngram shard are not included. Keep both existing local GGUF shards together.
+          This runtime includes the Shale engine, Python 3.12, server dependencies, and CUDA user-space libraries.
+
+          1. Build the matching tokenizer and Chinese/English 131K draft vocabulary offline:
+             tools/prepare_qwen4_draft_vocab.sh /path/to/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf
+          2. Start the local API server for DeepSeek Harness:
+             MODEL_PATH=/path/to/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf tools/run_qwen4_server.sh
+             The default API address is http://127.0.0.1:8080. Set HOST only if you intend to expose it on your LAN.
+          3. For direct CLI use:
+             MODEL_PATH=/path/to/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf tools/run_qwen4_cli.sh --prompt "Hello" --max-new 128
+
+          The 2080 Ti profile enables the repository's sm_75 optimizations plus the reported GDN and INT8 prefill paths.
+          Actual speed depends on the card's power limit, clocks, cooling, and the local model files.
+          The article's 250 W non-A card results and the README's 320 W results are different test conditions.
+          EOF
+
+          (
+            cd "$out"
+            find . -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+          tar -C "$out" -cf - . | gzip -1 > "$GITHUB_WORKSPACE/shale-sm75-ubuntu24.04-cuda13-offline.tar.gz"
+          gzip -t "$GITHUB_WORKSPACE/shale-sm75-ubuntu24.04-cuda13-offline.tar.gz"
+          sha256sum "$GITHUB_WORKSPACE/shale-sm75-ubuntu24.04-cuda13-offline.tar.gz" \
+            > "$GITHUB_WORKSPACE/shale-sm75-ubuntu24.04-cuda13-offline.tar.gz.sha256"
+
+      - name: Upload complete offline bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: shale-sm75-ubuntu24.04-cuda13-offline
+          path: |
+            shale-sm75-ubuntu24.04-cuda13-offline.tar.gz
+            shale-sm75-ubuntu24.04-cuda13-offline.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 30
