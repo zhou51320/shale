@@ -7,6 +7,8 @@ model=${MODEL_PATH:-}
 vocab=${DRAFT_VOCAB:-"$root/model-data/qwen4-draft-131072-enzh.bin"}
 tokenizer="$root/model-data/tokenizer"
 python="$root/python/bin/python3.12"
+vision_mode=${VISION_MODE:-off}
+mmproj=${MMPROJ_PATH:-}
 
 if [ -z "$model" ] || [ ! -f "$model" ]; then
   echo "Set MODEL_PATH to your local IQ3_S GGUF first shard (the second PLE/ngram shard must be beside it)." >&2
@@ -43,40 +45,21 @@ export HF_HUB_OFFLINE=1
 export TRANSFORMERS_OFFLINE=1
 
 config="$root/model-data/serve-config.json"
-MODEL_PATH="$model" DRAFT_VOCAB="$vocab" TOKENIZER_PATH="$tokenizer" \
-  BUNDLE_ROOT="$root" "$python" - <<'PY'
-import json
-import os
-from pathlib import Path
-
-root = Path(os.environ["BUNDLE_ROOT"])
-config = json.loads((root / "presets/rtx2080ti-22gb-mod.json").read_text(encoding="utf-8"))
-config.pop("_comment", None)
-config["exe"] = str(root / "engine/strata-poly")
-config["model"] = os.environ["MODEL_PATH"]
-config["tokenizer"] = os.environ["TOKENIZER_PATH"]
-config["host"] = os.environ.get("HOST", "127.0.0.1")
-config["port"] = int(os.environ.get("PORT", "8080"))
-config["env"]["STRATA_GDN_MMA"] = "1"
-args = config["args"]
-clean = []
-i = 0
-while i < len(args):
-    if args[i] == "--draft-model":
-        i += 2
-        continue
-    if args[i] == "--draft-vocab-file":
-        clean.extend((args[i], os.environ["DRAFT_VOCAB"]))
-        i += 2
-        continue
-    clean.append(args[i])
-    i += 1
-config["args"] = clean
-(root / "model-data").mkdir(exist_ok=True)
-(root / "model-data/serve-config.json").write_text(
-    json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-)
-PY
+config_args=""
+if [ "$vision_mode" = off ]; then
+  "$python" "$root/tools/configure_qwen4_server.py" \
+    --bundle-root "$root" --model "$model" --vocab "$vocab" --tokenizer "$tokenizer" \
+    --vision-mode off --host "${HOST:-127.0.0.1}" --port "${PORT:-8080}"
+else
+  if [ -z "$mmproj" ]; then
+    echo "Set MMPROJ_PATH to your local Qwen4 mmproj-BF16.gguf when VISION_MODE=cpu or gpu." >&2
+    exit 2
+  fi
+  "$python" "$root/tools/configure_qwen4_server.py" \
+    --bundle-root "$root" --model "$model" --vocab "$vocab" --tokenizer "$tokenizer" \
+    --vision-mode "$vision_mode" --mmproj "$mmproj" \
+    --host "${HOST:-127.0.0.1}" --port "${PORT:-8080}"
+fi
 
 exec "$python" -m serve.server --engine strata --config "$config" \
-  --host "${HOST:-127.0.0.1}" --port "${PORT:-8080}" "$@"
+  --offline --host "${HOST:-127.0.0.1}" --port "${PORT:-8080}" "$@"
