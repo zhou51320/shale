@@ -15,10 +15,12 @@ on:
       - 'presets/rtx2080ti-22gb-mod.json'
       - 'tools/build_draft_vocab.py'
       - 'tools/collect_offline_libs.py'
+      - 'tools/configure_qwen4_server.py'
       - 'tools/prepare_qwen4_draft_vocab.sh'
       - 'tools/run_qwen4_cli.sh'
       - 'tools/run_qwen4_server.sh'
       - 'tools/test_prepare_qwen4_draft_vocab.py'
+      - 'tools/test_qwen4_server_config.py'
   workflow_dispatch:
 
 permissions:
@@ -85,7 +87,9 @@ jobs:
           install -m 755 tools/run_qwen4_server.sh "$out/tools/run_qwen4_server.sh"
           install -m 644 tools/build_draft_vocab.py "$out/tools/build_draft_vocab.py"
           install -m 644 tools/collect_offline_libs.py "$out/tools/collect_offline_libs.py"
+          install -m 644 tools/configure_qwen4_server.py "$out/tools/configure_qwen4_server.py"
           install -m 644 tools/test_prepare_qwen4_draft_vocab.py "$out/tools/test_prepare_qwen4_draft_vocab.py"
+          install -m 644 tools/test_qwen4_server_config.py "$out/tools/test_qwen4_server_config.py"
           cp -a terminal/tools "$out/terminal/tools"
           cp -a terminal/strata_cli "$out/terminal/strata_cli"
           cp -a terminal/serve "$out/terminal/serve"
@@ -132,15 +136,18 @@ jobs:
           "$out/python/bin/python3.12" "$out/tools/test_prepare_qwen4_draft_vocab.py" "$out"
           rm -f "$out/model-data/synthetic-qwen4.gguf" "$out/model-data/synthetic-qwen4-draft.bin"
           rm -rf "$out/model-data/tokenizer"
+          "$out/python/bin/python3.12" "$out/tools/test_qwen4_server_config.py"
           "$out/python/bin/python3.12" -m serve.server --help >/dev/null
 
           cat > "$out/BUILD_INFO.txt" <<EOF
           Source repository: $GITHUB_REPOSITORY
           Source revision: $(git rev-parse HEAD)
           Engine: strata-poly (CUDA 13.0, sm_75)
+          Vision reader: strata-vision (CUDA 13.0, sm_75; CPU and GPU selectable)
           Host baseline: Ubuntu 24.04 x86_64, AVX host floor
           NVIDIA driver: supplied by target host; 580.65 or newer required
           Model weights: not included; use the local Qwen4 GSQ-RCO IQ3_S GGUF shards
+          mmproj: not included; set MMPROJ_PATH to the local Qwen4 mmproj when VISION_MODE=cpu or gpu
           Draft vocabulary: generate from the local IQ3_S first shard with tools/prepare_qwen4_draft_vocab.sh
           EOF
 
@@ -160,6 +167,7 @@ jobs:
           The IQ3_S model already contains its MTP layer; no separate MTP file is needed.
           This runtime includes the Shale text engine and CUDA-capable vision reader, Python 3.12, server dependencies,
           and CUDA user-space libraries. The reader can also encode images on the CPU without using the GPU.
+          The Qwen4 mmproj image encoder is not included: set MMPROJ_PATH to your existing local mmproj-BF16.gguf.
 
           model-data/ is generated runtime data; do not copy model weights into it. It starts empty.
           1. Build the matching tokenizer and Chinese/English 131K draft vocabulary offline from the IQ3_S first shard:
@@ -169,9 +177,10 @@ jobs:
              MODEL_PATH=/path/to/model-dir/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf tools/run_qwen4_server.sh
              The first launch writes model-data/serve-config.json using those absolute paths.
              The default API address is http://127.0.0.1:8080. Set HOST only if you intend to expose it on your LAN.
-          3. To enable images, point at your local mmproj and choose the encoder:
+          3. To enable image input for DeepSeek Harness, point at your local mmproj and choose the encoder:
              VISION_MODE=gpu MMPROJ_PATH=/path/to/mmproj-BF16.gguf MODEL_PATH=/path/to/model-dir/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf tools/run_qwen4_server.sh
-             Use VISION_MODE=cpu to encode on the E5 CPU, or VISION_MODE=off for text-only mode. GPU mode uses about 1.6 GiB for the reader.
+             Use VISION_MODE=cpu for image encoding on the E5 CPU (slower, no vision VRAM use), or VISION_MODE=off for text-only service.
+             GPU mode uses about 1.6 GiB for the reader. The default is off. Modes are written into model-data/serve-config.json.
           4. For direct CLI use (text only):
              MODEL_PATH=/path/to/model-dir/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf tools/run_qwen4_cli.sh --prompt "Hello" --max-new 128
 
