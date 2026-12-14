@@ -58,6 +58,18 @@ jobs:
       - name: Build strata-poly
         run: cmake --build build-sm75 --target strata-poly --parallel 2
 
+      - name: Configure CUDA 13 sm_75 vision reader for the legacy E5 CPU
+        run: |
+          cmake -S terminal/tools/vision -B build-vision-sm75 -G Ninja \
+            -DSTRATA_VISION_CUDA=ON \
+            -DSTRATA_PORTABLE=OFF \
+            -DSTRATA_ISA_FLOOR=avx \
+            -DCMAKE_CUDA_ARCHITECTURES=75-real \
+            -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build strata-vision
+        run: cmake --build build-vision-sm75 --target strata-vision --parallel 2
+
       - name: Assemble relocatable offline runtime
         shell: bash
         run: |
@@ -67,6 +79,7 @@ jobs:
           mkdir -p "$out"/{engine,lib,python/bin,python/lib,python-packages,terminal,tools,presets,model-data}
 
           install -m 755 build-sm75/strata-poly "$out/engine/strata-poly"
+          install -m 755 build-vision-sm75/bin/strata-vision "$out/engine/strata-vision"
           install -m 755 tools/prepare_qwen4_draft_vocab.sh "$out/tools/prepare_qwen4_draft_vocab.sh"
           install -m 755 tools/run_qwen4_cli.sh "$out/tools/run_qwen4_cli.sh"
           install -m 755 tools/run_qwen4_server.sh "$out/tools/run_qwen4_server.sh"
@@ -90,6 +103,7 @@ jobs:
 
           # CUDA user-space libraries travel with the bundle. The kernel driver and libcuda.so.1 do not.
           binary_args=(--binary "$out/engine/strata-poly" \
+            --binary "$out/engine/strata-vision" \
             --binary "$out/python/bin/python3.12" \
             --binary "$out/python/lib/libpython3.12.so.1.0")
           while IFS= read -r -d '' extension; do
@@ -113,6 +127,7 @@ jobs:
           export PYTHONHASHSEED=0
           "$out/python/bin/python3.12" -c \
             'import regex, numpy, PIL, serve.server, strata_control.procs, strata_cli.client, strata_tokenizer; print("offline Python imports: PASS")'
+          "$out/engine/strata-vision" --version
           "$out/tools/prepare_qwen4_draft_vocab.sh" --help
           "$out/python/bin/python3.12" "$out/tools/test_prepare_qwen4_draft_vocab.py" "$out"
           rm -f "$out/model-data/synthetic-qwen4.gguf" "$out/model-data/synthetic-qwen4-draft.bin"
@@ -143,17 +158,21 @@ jobs:
           The Q8_0 n-gram table is shared by the quantizations and saves disk space. The BF16 table also works if you prefer it;
           link that file to the same expected -00002-of-00002.gguf name instead.
           The IQ3_S model already contains its MTP layer; no separate MTP file is needed.
-          This runtime includes the Shale engine, Python 3.12, server dependencies, and CUDA user-space libraries.
+          This runtime includes the Shale text engine and CUDA-capable vision reader, Python 3.12, server dependencies,
+          and CUDA user-space libraries. The reader can also encode images on the CPU without using the GPU.
 
           model-data/ is generated runtime data; do not copy model weights into it. It starts empty.
           1. Build the matching tokenizer and Chinese/English 131K draft vocabulary offline from the IQ3_S first shard:
              tools/prepare_qwen4_draft_vocab.sh /path/to/model-dir/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf
              This creates model-data/tokenizer/ and model-data/qwen4-draft-131072-enzh.bin.
-          2. Start the local API server for DeepSeek Harness:
+          2. Start text-only API serving for DeepSeek Harness (the default):
              MODEL_PATH=/path/to/model-dir/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf tools/run_qwen4_server.sh
              The first launch writes model-data/serve-config.json using those absolute paths.
              The default API address is http://127.0.0.1:8080. Set HOST only if you intend to expose it on your LAN.
-          3. For direct CLI use:
+          3. To enable images, point at your local mmproj and choose the encoder:
+             VISION_MODE=gpu MMPROJ_PATH=/path/to/mmproj-BF16.gguf MODEL_PATH=/path/to/model-dir/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf tools/run_qwen4_server.sh
+             Use VISION_MODE=cpu to encode on the E5 CPU, or VISION_MODE=off for text-only mode. GPU mode uses about 1.6 GiB for the reader.
+          4. For direct CLI use (text only):
              MODEL_PATH=/path/to/model-dir/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf tools/run_qwen4_cli.sh --prompt "Hello" --max-new 128
 
           The 2080 Ti profile enables the repository's sm_75 optimizations plus the reported GDN and INT8 prefill paths.
