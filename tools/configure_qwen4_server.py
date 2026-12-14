@@ -71,7 +71,9 @@ def make_config(args: argparse.Namespace) -> tuple[Path, dict]:
     i = 0
     preset_args = config.get("args", [])
     while i < len(preset_args):
-        if preset_args[i] == "--draft-model":
+        if preset_args[i] in ("--draft-model", "--model"):
+            if preset_args[i] == "--model":
+                clean_args.extend(("--model", str(model)))
             i += 2
             continue
         if preset_args[i] == "--draft-vocab-file":
@@ -80,6 +82,8 @@ def make_config(args: argparse.Namespace) -> tuple[Path, dict]:
             continue
         clean_args.append(preset_args[i])
         i += 1
+    if "--model" not in clean_args:
+        clean_args[0:0] = ["--model", str(model)]
     config["args"] = clean_args
     config.pop("vision", None)
 

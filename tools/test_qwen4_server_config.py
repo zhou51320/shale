@@ -58,6 +58,7 @@ class ServerConfigModes(unittest.TestCase):
         self.assertEqual(config["model"], str(self.model.resolve()))
         self.assertEqual(config["log"], str((self.root / "model-data" / "shale-engine.log").resolve()))
         args = config["args"]
+        self.assertEqual(args[:2], ["--model", str(self.model.resolve())])
         self.assertEqual(args[args.index("--draft-vocab-file") + 1], str(self.vocab.resolve()))
         self.assertNotIn("--draft-model", args)
 
