@@ -56,6 +56,7 @@ class ServerConfigModes(unittest.TestCase):
         config = json.loads(self.config.read_text(encoding="utf-8"))
         self.assertNotIn("vision", config)
         self.assertEqual(config["model"], str(self.model.resolve()))
+        self.assertEqual(config["log"], str((self.root / "model-data" / "shale-engine.log").resolve()))
         args = config["args"]
         self.assertEqual(args[args.index("--draft-vocab-file") + 1], str(self.vocab.resolve()))
         self.assertNotIn("--draft-model", args)

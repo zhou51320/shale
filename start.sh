@@ -95,4 +95,5 @@ fi
 export MODEL_PATH="$model"
 export VISION_MODE="$vision_mode"
 export MMPROJ_PATH="$mmproj"
+export PYTHONNOUSERSITE=1
 exec "$root/tools/run_qwen4_server.sh" "$@"

@@ -40,6 +40,7 @@ fi
 
 export PYTHONHOME="$root/python"
 export PYTHONPATH="$root/python-packages:$root/terminal:$root/terminal/tools"
+export PYTHONNOUSERSITE=1
 export LD_LIBRARY_PATH="$root/lib:$root/python/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export HF_HUB_OFFLINE=1
 export TRANSFORMERS_OFFLINE=1
@@ -47,7 +48,7 @@ export TRANSFORMERS_OFFLINE=1
 config="$root/model-data/serve-config.json"
 config_args=""
 if [ "$vision_mode" = off ]; then
-  "$python" "$root/tools/configure_qwen4_server.py" \
+  "$python" -S "$root/tools/configure_qwen4_server.py" \
     --bundle-root "$root" --model "$model" --vocab "$vocab" --tokenizer "$tokenizer" \
     --vision-mode off --host "${HOST:-127.0.0.1}" --port "${PORT:-8080}"
 else
@@ -55,11 +56,11 @@ else
     echo "Set MMPROJ_PATH to your local Qwen4 mmproj-BF16.gguf when VISION_MODE=cpu or gpu." >&2
     exit 2
   fi
-  "$python" "$root/tools/configure_qwen4_server.py" \
+  "$python" -S "$root/tools/configure_qwen4_server.py" \
     --bundle-root "$root" --model "$model" --vocab "$vocab" --tokenizer "$tokenizer" \
     --vision-mode "$vision_mode" --mmproj "$mmproj" \
     --host "${HOST:-127.0.0.1}" --port "${PORT:-8080}"
 fi
 
-exec "$python" -m serve.server --engine strata --config "$config" \
+exec "$python" -S -m serve.server --engine strata --config "$config" \
   --offline --host "${HOST:-127.0.0.1}" --port "${PORT:-8080}" "$@"

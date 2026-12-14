@@ -64,6 +64,7 @@ def make_config(args: argparse.Namespace) -> tuple[Path, dict]:
     config["tokenizer"] = str(tokenizer_dir)
     config["host"] = args.host
     config["port"] = args.port
+    config["log"] = str((root / "model-data" / "shale-engine.log").resolve())
     config.setdefault("env", {})["STRATA_GDN_MMA"] = "1"
 
     clean_args: list[str] = []

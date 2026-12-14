@@ -45,6 +45,7 @@ fi
 
 export PYTHONHOME="$root/python"
 export PYTHONPATH="$root/python-packages:$root/terminal:$root/terminal/tools"
+export PYTHONNOUSERSITE=1
 export LD_LIBRARY_PATH="$root/lib:$root/python/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export HF_HUB_OFFLINE=1
 export TRANSFORMERS_OFFLINE=1
@@ -53,8 +54,8 @@ export PYTHONHASHSEED=0
 work=$(mktemp -d "$root/model-data/tokenizer.XXXXXX")
 trap 'rm -rf "$work"' EXIT HUP INT TERM
 
-"$root/python/bin/python3.12" "$root/terminal/tools/strata_tokenizer.py" --gguf "$model" --out "$work"
-"$root/python/bin/python3.12" "$root/tools/build_draft_vocab.py" \
+"$root/python/bin/python3.12" -S "$root/terminal/tools/strata_tokenizer.py" --gguf "$model" --out "$work"
+"$root/python/bin/python3.12" -S "$root/tools/build_draft_vocab.py" \
   --k 131072 --mode cjk-hybrid --tokenizer "$work/tokenizer" --out "$work/draft.bin"
 
 expected_bytes=$((131072 * 4))
