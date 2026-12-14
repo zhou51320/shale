@@ -80,4 +80,3 @@
 ## Execution Choice
 
 Use Native implementation in this session. The files share one workflow and one launcher contract; a single sequential implementation keeps the staged config, dependency closure, and docs aligned.
-
