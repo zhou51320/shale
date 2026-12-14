@@ -13,6 +13,23 @@ if [ -z "$model" ] || [ ! -f "$model" ]; then
   exit 2
 fi
 model=$(CDPATH= cd -- "$(dirname -- "$model")" && pwd -P)/$(basename -- "$model")
+case "$model" in
+  *-00001-of-00002.gguf) companion=${model%-00001-of-00002.gguf}-00002-of-00002.gguf ;;
+  *)
+    echo "MODEL_PATH must name the IQ3_S first shard ending in -00001-of-00002.gguf." >&2
+    exit 2
+    ;;
+esac
+if [ ! -f "$companion" ]; then
+  model_dir=$(dirname -- "$model")
+  echo "The model's second GGUF shard is missing: $companion" >&2
+  echo "ModelScope stores the shared Q8_0 n-gram table under ngram/. Create the expected shard link with:" >&2
+  printf '  ln -s %s %s\n' \
+    "'$model_dir/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf'" \
+    "'$companion'" >&2
+  echo "If your n-gram file is elsewhere, replace the first path with its actual location." >&2
+  exit 2
+fi
 if [ ! -f "$vocab" ] || [ ! -f "$tokenizer/vocab.json" ]; then
   echo "Prepare the local model's tokenizer and 131K draft vocabulary with:" >&2
   echo "  $root/tools/prepare_qwen4_draft_vocab.sh '$model'" >&2
