@@ -27,12 +27,15 @@ struct GdnMmaArgs {
     int dim = 0, heads = 0, key_heads = 0, rows = 0;
     int64_t qk_row_stride = 0, v_row_stride = 0, gate_row_stride = 0;
     float query_scale = 1.f;
+    bool qkv_is_f16 = false;
 };
 
 // Pure host contract check, without touching device buffers or initializing CUDA.
 bool gdn_mma_supported(const GdnMmaArgs& args);
 // Checks/prepares the current device for this geometry; does not inspect tensors.
 bool gdn_mma_available(int dim, int heads, int key_heads);
+// True when the prepared device path supports FP16 Q/K/V inputs (qkv_is_f16=true).
+bool gdn_mma_supports_qkv_f16(int dim, int heads, int key_heads);
 // False before any tensor mutation when the contract or hardware is unsupported.
 // Accepted calls enqueue on stream (CUDA stream as void*); launch errors throw.
 // Async errors must be checked by the caller at its normal synchronization boundary.

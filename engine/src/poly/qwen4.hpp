@@ -45,6 +45,9 @@ protected:
     void on_read_done(int64_t pos0, int n) override;
     void on_keep(int64_t pos0, int n) override;
     void on_keep_replay(bool active) override;
+    bool gdn_pingpong_enabled() const override;
+    bool on_keep_fast(int n, int win) override;
+    void on_state_barrier() override;
     void on_reset() override;
     void set_df2_active(bool on) override;
     bool has_dflash2() const override { return df2_ != nullptr; }
@@ -76,6 +79,8 @@ protected:
     int guess_vocab() const override { return 131072; }
     size_t extra_bytes() const override;
     void save_layer(int il, int64_t pos, uint8_t* dst) override;
+    bool can_async_state_snap() const override { return true; }
+    void save_extra_layer(int il, int64_t pos, uint8_t* dst) override;
     void load_extra(const uint8_t* src, int64_t pos) override;
     void alloc_caches() override;
     void assign_scratch() override;
@@ -86,6 +91,9 @@ protected:
     int streams() const override { return hc_; }
     void reset_call() override;
     void begin_step(const int32_t* tokens, int n) override;
+    bool defer_begin_step_after_first(int n) const override;
+    void on_after_first_part(const int32_t* tokens, int n) override;
+    void on_after_whole_pass() override;
     void on_copy_seq(int from, int to) override;
     void layer_head(Layer& L, int il, int n) override;
     void layer_tail(Layer& L, int il, int n) override;
@@ -103,8 +111,8 @@ protected:
 #else
         if (!bell_ && !rows_of_ && !opt_.dump && n >= 1 && n <= 8) {
             if (whole_rec_) return true;
-            return uva_qsa_enabled() && decode_graph_sm75() && all_cached() && all_moe_ids_supported_ &&
-                   n * n_used_ <= card_rows();
+            return uva_qsa_enabled() && decode_graph_sm75() && all_cached() && card_slots_ready() &&
+                   all_moe_ids_supported_ && n * n_used_ <= card_rows();
         }
         return false;
 #endif
@@ -151,6 +159,8 @@ private:
         Dev conv, dt, a, o_norm;
         float* past = nullptr;     ///< 3 * conv_dim in state_
         float* s = nullptr;        ///< v_heads * s_dim * s_dim in state_
+        float* s_alt = nullptr;    ///< Shale v0.5 D3: ping-pong secondary bank
+        int gdn_idx = -1;          ///< 0..n_gdn_-1 index for D3 replay logs
 
         // PLE (blk.1)
         Dev ple_key, ple_value, ple_norm_key, ple_norm_query, ple_norm_conv, ple_conv1d;
@@ -212,10 +222,14 @@ private:
 
     GrWeights load_gr(int il, const char* prefix, bool need_inject);
     Dev load_hc_norm(const TensorInfo* t, const std::string& name);
-    void gr_read(const GrWeights& w, const float* r_in, float* out_mixed, void* out_xq, float* out_inj, int n);
+    void gr_read(const GrWeights& w, const float* r_in, float* out_mixed, void* out_xq, float* out_inj, int n,
+                 bool need_mixed_i8m = true, bool skip_mixed_f32 = false);
     void gr_read_after_write(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
-                             float* out_mixed, void* out_xq, float* out_inj, int n);
-    void gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n);
+                             float* out_mixed, void* out_xq, float* out_inj, int n, bool need_mixed_i8m = true,
+                             bool skip_mixed_f32 = false, bool block_out_is_f16 = false);
+    void gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n,
+                   const void* first_i8m = nullptr, bool xn_is_f16 = false, bool need_mixed_i8m = true,
+                   bool skip_mixed_f32 = false);
 
     void prepare_ple(const int32_t* tokens, int n, bool async_stream, bool direct_metal = false);
     void ple(Block& B, int n);
@@ -298,10 +312,14 @@ private:
     float* h_ple_emb_ = nullptr;   ///< pinned [rows_, ple_dim_]
     void* ple_stream_ = nullptr;
     void* ev_ple_ = nullptr;
+    void* ev_ple_used_ = nullptr;
     int ple_prepared_rows_ = 0;
     bool ple_inflight_ = false;
     bool ple_wait_needed_ = false;
+    bool ple_used_pending_ = false;
     bool gr_deferred_write_ = false;
+    bool gr_deferred_moe_persistent_ = false;
+    bool gr_deferred_moe_det_ = false;
     std::atomic<bool> ple_warm_stop_{false};
     std::thread ple_warmer_;
     int prev_b6_rows_ = -1;
@@ -333,6 +351,7 @@ private:
     float *score_ = nullptr, *awork_ = nullptr, *q8w_ = nullptr, *sg_ = nullptr;
     size_t score_floats_ = 0, work_halves_ = 0;
     bool fattn_ = false, fdec_ = false;
+    bool want_ao_f16_ = false, ao_is_f16_ = false;
     int64_t fdec_from_ = 0;
 
     // --kv-resident streaming state
@@ -377,6 +396,21 @@ private:
     bool df2_active_ = true;   ///< set_df2_active(): off skips the tap/drafter setup, the plain forward
     bool full_snaps_ = false;
     bool all_moe_ids_supported_ = false;
+
+    // Shale v0.5 D3: GDN Zero-Snapshot Ping-Pong + Lightweight 0-ULP Replay (STRATA_GDN_V05)
+    bool gdn_pp_active_ = false;
+    int gdn_active_bank_ = 0;
+    int gdn_pp_max_win_ = 0;
+    size_t small_snap_ple_n_ = 0;
+    size_t small_snap_stride_ = 0;
+    float* gdn_s_alt_ = nullptr;
+    float* gdn_small_snap_ = nullptr;
+    float* gdn_qkv_log_ = nullptr;
+    float* gdn_alpha_log_ = nullptr;
+    float* gdn_beta_log_ = nullptr;
+    float** d_gdn_s_ptrs_[2] = {nullptr, nullptr};
+    float** d_small_dst_ptrs_ = nullptr;
+    int* d_gdn_bank_ = nullptr;
 };
 
 }  // namespace strata::poly

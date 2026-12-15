@@ -4,9 +4,12 @@
 //   - Online FP32 exp2f Softmax with exact per-token causal truncation
 //   - Unsigned P_u8 in [0, 255] via native IMMA.8816.U8.S8 with exact 16-key V Q8_0 scale folding
 //   - Warp-Split-D2 for D=256 multi-token kernel -> o_acc <= 32 regs/thread, 0 B STACK, 0 B LOCAL, 0 LDL, 0 STL!
+#define STRATA_Q81_FASTMATH_DIV 1
 #include "fdec_int8tc_sm75.hpp"
 
 #if !defined(GGML_USE_HIP) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+
+#include "strata/kernels/q8_1_finite.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -29,6 +32,21 @@ bool fdec_int8tc_enabled() {
 }
 
 namespace {
+
+int fdec_d6b_v05_mask() {
+    static const int mask = [] {
+        const char* v = std::getenv("STRATA_D6B_V05");
+        if (v && v[0] != '\0') return std::atoi(v);
+        return 7;
+    }();
+    return mask;
+}
+
+struct FdecQ81Block {
+    half2 ds;
+    int8_t qs[32];
+};
+static_assert(sizeof(FdecQ81Block) == 36, "q8_1 block");
 
 constexpr float kLog2E = 1.4426950408889634f;
 constexpr float kLn2   = 0.6931471805599453f;
@@ -944,6 +962,70 @@ fdec_int8tc_reduce_kernel(
     out[base_h * D + d] = (l_sum > 0.f) ? (o_sum / l_sum) : 0.0f;
 }
 
+// Shale v0.5 D6-B (bit 2): Fused Split-KV online reduction + optional sigmoid output gate + inline Q8_1 quantization.
+// Eliminates standalone q4_mul_sigmoid_q8_1_kernel (or native_quantize_q8_1) launch and FP32 att_ DRAM round-trip.
+// 0 B SMEM, 0 B STACK, 0 B LOCAL, 0-ULP identical to reduce + mul_sigmoid + q8_1_quant.
+template <int D, bool HAS_GATE>
+__global__ void __launch_bounds__(D)
+fdec_int8tc_reduce_gated_q8_kernel(
+    const float* __restrict__ O_part,
+    const float* __restrict__ ML_part,
+    float* __restrict__ out,
+    float* __restrict__ ml_out,
+    const float* __restrict__ gate_qg,
+    FdecQ81Block* __restrict__ q8_out,
+    int M, int n_head, int n_splits) {
+    static_assert(D >= 32 && (D % 32) == 0);
+    const int h   = (int) blockIdx.x;
+    const int tok = (int) blockIdx.y;
+    const int d   = (int) threadIdx.x;
+    const size_t stride_h = (size_t) M * (size_t) n_head;
+    const size_t base_h   = (size_t) tok * (size_t) n_head + (size_t) h;
+
+    float m_max = -INFINITY;
+    for (int s = 0; s < n_splits; ++s) {
+        const float ms = ML_part[((size_t) s * stride_h + base_h) * 2 + 0];
+        m_max = fmaxf(m_max, ms);
+    }
+    float l_sum = 0.0f;
+    float o_sum = 0.0f;
+    for (int s = 0; s < n_splits; ++s) {
+        const size_t idx = (size_t) s * stride_h + base_h;
+        const float ms = ML_part[idx * 2 + 0];
+        if (ms > -1e30f && m_max > -1e30f) {
+            const float w = exp2f(ms - m_max);
+            l_sum += ML_part[idx * 2 + 1] * w;
+            o_sum = fmaf(O_part[idx * D + d], w, o_sum);
+        }
+    }
+    if (ml_out && d == 0) {
+        ml_out[base_h * 2 + 0] = (m_max > -1e30f) ? (m_max * kLn2) : -INFINITY;
+        ml_out[base_h * 2 + 1] = l_sum;
+    }
+    float val = (l_sum > 0.f) ? (o_sum / l_sum) : 0.0f;
+    if (out) out[base_h * D + d] = val;
+
+    if constexpr (HAS_GATE) {
+        const size_t g_i = base_h * (size_t) (2 * D) + (size_t) D + (size_t) d;
+        val *= 1.0f / (1.0f + expf(-gate_qg[g_i]));
+    }
+
+    float amax = fabsf(val);
+    float sum  = val;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+        sum += __shfl_xor_sync(0xffffffffu, sum, off);
+    }
+    const float qd = strata::kernels::q8_1_finite(strata::kernels::q81_div(amax, 127.0f));
+    const int8_t q = strata::kernels::q8_1_quant(val, qd, amax);
+    const size_t blk_i = base_h * (size_t) (D >> 5) + (size_t) (d >> 5);
+    q8_out[blk_i].qs[d & 31] = q;
+    if ((d & 31) == 0) {
+        q8_out[blk_i].ds = strata::kernels::q8_1_ds(qd, sum);
+    }
+}
+
 template <int D>
 void configure_carveout_if_not_capturing(cudaStream_t s) {
     static bool configured = false;
@@ -974,16 +1056,22 @@ bool launch_dense_dim(const float* q, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n,
                       const long long* at, int room, float* out,
                       int n_head, int kv_heads, int G, float scale,
                       float* scratch, size_t scratch_floats, cudaStream_t s,
-                      bool whole, float* ml_out, int ring) {
+                      bool whole, float* ml_out, int ring,
+                      void* q8_out, const float* gate_qg) {
     configure_carveout_if_not_capturing<D>(s);
     const int nq = n * G;
     const size_t kv_stride = kq8.rs ? kq8.rs : (size_t) kv_heads * D;
     const size_t sc_stride = kq8.ss ? kq8.ss : (kv_stride >> 5);
+    const int d6b = fdec_d6b_v05_mask();
+    const bool split_opt = (d6b & 2) != 0;
+    const bool fuse_q8   = (d6b & 4) != 0 && q8_out != nullptr && !ml_out;
     // Use actual pos+n when known; in Whole-Trunk Graph (at != nullptr) dense path typically covers <= 2048 keys
-    // (QSA takes over > 2048) or up to room for pure-dense models. Avoid over-splitting short context into tiny 16-key
-    // chunks that blow O_part DRAM traffic and leave 75% of 1tile warps idle.
+    // (QSA takes over > 2048) or up to room for pure-dense models.
     const int cur_rows = std::max(1, (int) (pos + n));
-    const int est_rows = at ? std::min(std::max(cur_rows, 512), std::max(512, room)) : cur_rows;
+    const int est_rows = at
+        ? (split_opt ? std::max(cur_rows, std::min(std::max(512, room), 4096))
+                     : std::min(std::max(cur_rows, 512), std::max(512, room)))
+        : cur_rows;
     const size_t per_split_floats = (size_t) n * n_head * (size_t) (D + 2);
     const size_t budget = std::min(scratch_floats, (size_t) kMaxSplitBudgetFloats);
     const int max_splits_mem = (int) (budget / per_split_floats);
@@ -991,11 +1079,25 @@ bool launch_dense_dim(const float* q, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n,
 
     const float scale_log2e = scale * kLog2E;
 
+    auto launch_reduce = [&](float* O_part, float* ML_part, int n_splits) {
+        if (fuse_q8) {
+            if (gate_qg) {
+                fdec_int8tc_reduce_gated_q8_kernel<D, true><<<dim3(n_head, n), D, 0, s>>>(
+                    O_part, ML_part, out, ml_out, gate_qg, static_cast<FdecQ81Block*>(q8_out), n, n_head, n_splits);
+            } else {
+                fdec_int8tc_reduce_gated_q8_kernel<D, false><<<dim3(n_head, n), D, 0, s>>>(
+                    O_part, ML_part, out, ml_out, nullptr, static_cast<FdecQ81Block*>(q8_out), n, n_head, n_splits);
+            }
+        } else {
+            fdec_int8tc_reduce_kernel<D><<<dim3(n_head, n), D, 0, s>>>(O_part, ML_part, out, ml_out, n, n_head, n_splits);
+        }
+    };
+
     if (nq <= 8) {
         const int target_ctas = 136;
-        // Aim for >= 64 keys/split so all 4 warps (BK=64) stay active; cap at 8 splits when <= 2048 keys
+        // Aim for >= 64 keys/split so all 4 warps (BK=64) stay active
         const int max_by_len  = std::max(1, est_rows / 64);
-        const int cap_short   = (est_rows <= 2048) ? 8 : 34;
+        const int cap_short   = split_opt ? ((est_rows <= 2048) ? 16 : 34) : ((est_rows <= 2048) ? 8 : 34);
         const int n_splits = std::max(1, std::min({max_splits_mem, std::max(1, target_ctas / kv_heads), max_by_len, cap_short}));
         float* O_part  = scratch;
         float* ML_part = scratch + (size_t) n_splits * n * n_head * D;
@@ -1003,23 +1105,33 @@ bool launch_dense_dim(const float* q, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n,
             q, kq8.codes, kq8.scales, vq8.codes, vq8.scales, kv_stride, sc_stride,
             (long long) pos, at, nullptr, 0, nullptr,
             O_part, ML_part, n, n_head, kv_heads, G, n_splits, scale_log2e, whole, ring);
-        fdec_int8tc_reduce_kernel<D><<<dim3(n_head, n), D, 0, s>>>(O_part, ML_part, out, ml_out, n, n_head, n_splits);
+        launch_reduce(O_part, ML_part, n_splits);
         ck_launch("dense_1tile");
         return true;
     } else {
         const int q_blks = (nq + 31) / 32;
-        const int target_ctas = 136;
-        const int max_by_len  = std::max(1, est_rows / 64);
         const int denom = kv_heads * q_blks;
-        const int cap_short   = (est_rows <= 2048) ? 8 : 34;
-        const int n_splits = std::max(1, std::min({max_splits_mem, std::max(1, target_ctas / denom), max_by_len, cap_short}));
+        int n_splits = 1;
+        if (split_opt) {
+            // Shale v0.5 D6-B (bit 1): multi_dense uses BK=32; fill all 68 SMs (1 wave <= 4096 keys, 2 waves > 4096)
+            // while keeping O_part <= 2.24 MiB inside L2 cache.
+            const int target_ctas = (est_rows > 4096) ? 136 : 68;
+            const int max_by_len  = std::max(1, (est_rows + 31) / 32);
+            const int cap_splits  = (est_rows > 4096) ? 48 : 34;
+            n_splits = std::max(1, std::min({max_splits_mem, std::max(1, target_ctas / denom), max_by_len, cap_splits}));
+        } else {
+            const int target_ctas = 136;
+            const int max_by_len  = std::max(1, est_rows / 64);
+            const int cap_short   = (est_rows <= 2048) ? 8 : 34;
+            n_splits = std::max(1, std::min({max_splits_mem, std::max(1, target_ctas / denom), max_by_len, cap_short}));
+        }
         constexpr int NT = (D == 256) ? 256 : 128;
         float* O_part  = scratch;
         float* ML_part = scratch + (size_t) n_splits * n * n_head * D;
         fdec_int8tc_multi_dense_kernel<D><<<dim3(n_splits, kv_heads, q_blks), NT, 0, s>>>(
             q, kq8.codes, kq8.scales, vq8.codes, vq8.scales, kv_stride, sc_stride,
             (long long) pos, at, O_part, ML_part, n, n_head, kv_heads, G, n_splits, scale_log2e, whole, ring);
-        fdec_int8tc_reduce_kernel<D><<<dim3(n_head, n), D, 0, s>>>(O_part, ML_part, out, ml_out, n, n_head, n_splits);
+        launch_reduce(O_part, ML_part, n_splits);
         ck_launch("dense_multi");
         return true;
     }
@@ -1031,7 +1143,8 @@ bool launch_sparse_dim(const float* q, Kvq8 kq8, Kvq8 vq8,
                        float* out, float* scratch, size_t scratch_floats,
                        int n_head, int kv_heads, int G, int rows, float scale,
                        int ring, cudaStream_t s,
-                       int64_t pos, const long long* at, int hot_margin) {
+                       int64_t pos, const long long* at, int hot_margin,
+                       void* q8_out, const float* gate_qg) {
     configure_carveout_if_not_capturing<D>(s);
     const size_t kv_stride = kq8.rs ? kq8.rs : (size_t) kv_heads * D;
     const size_t sc_stride = kq8.ss ? kq8.ss : (kv_stride >> 5);
@@ -1067,7 +1180,18 @@ bool launch_sparse_dim(const float* q, Kvq8 kq8, Kvq8 vq8,
             0, nullptr, sel_ids, sel_cap, sel_count,
             O_part, ML_part, rows, n_head, kv_heads, G, n_splits, scale_log2e, true, ring);
     }
-    fdec_int8tc_reduce_kernel<D><<<dim3(n_head, rows), D, 0, s>>>(O_part, ML_part, out, nullptr, rows, n_head, n_splits);
+    const bool fuse_q8 = (fdec_d6b_v05_mask() & 4) != 0 && q8_out != nullptr;
+    if (fuse_q8) {
+        if (gate_qg) {
+            fdec_int8tc_reduce_gated_q8_kernel<D, true><<<dim3(n_head, rows), D, 0, s>>>(
+                O_part, ML_part, out, nullptr, gate_qg, static_cast<FdecQ81Block*>(q8_out), rows, n_head, n_splits);
+        } else {
+            fdec_int8tc_reduce_gated_q8_kernel<D, false><<<dim3(n_head, rows), D, 0, s>>>(
+                O_part, ML_part, out, nullptr, nullptr, static_cast<FdecQ81Block*>(q8_out), rows, n_head, n_splits);
+        }
+    } else {
+        fdec_int8tc_reduce_kernel<D><<<dim3(n_head, rows), D, 0, s>>>(O_part, ML_part, out, nullptr, rows, n_head, n_splits);
+    }
     ck_launch("sparse_qsa");
     return true;
 }
@@ -1099,9 +1223,10 @@ bool fdec_q8_int8tc_sm75(const float* q, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n,
                          const long long* at, int room, float* out,
                          int dim, int n_head, int kv_heads, float scale,
                          float* scratch, size_t scratch_floats, void* stream,
-                         bool whole, float* ml_out, int ring) {
+                         bool whole, float* ml_out, int ring,
+                         void* q8_out, const float* gate_qg) {
     if (!fdec_int8tc_available()) return false;
-    if (!q || !kq8.codes || !kq8.scales || !vq8.codes || !vq8.scales || !out || !scratch) return false;
+    if (!q || !kq8.codes || !kq8.scales || !vq8.codes || !vq8.scales || (!out && !q8_out) || !scratch) return false;
     if (n <= 0 || n > 8 || kv_heads <= 0 || n_head <= 0 || (n_head % kv_heads) != 0) return false;
     if (kq8.rs != vq8.rs || kq8.ss != vq8.ss) return false;
     const int G = n_head / kv_heads;
@@ -1111,9 +1236,9 @@ bool fdec_q8_int8tc_sm75(const float* q, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n,
     if (n == 1 && eff_len <= 2048) return false;
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
     switch (dim) {
-        case 64:  return launch_dense_dim<64> (q, kq8, vq8, pos, n, at, room, out, n_head, kv_heads, G, scale, scratch, scratch_floats, s, whole, ml_out, ring);
-        case 128: return launch_dense_dim<128>(q, kq8, vq8, pos, n, at, room, out, n_head, kv_heads, G, scale, scratch, scratch_floats, s, whole, ml_out, ring);
-        case 256: return launch_dense_dim<256>(q, kq8, vq8, pos, n, at, room, out, n_head, kv_heads, G, scale, scratch, scratch_floats, s, whole, ml_out, ring);
+        case 64:  return launch_dense_dim<64> (q, kq8, vq8, pos, n, at, room, out, n_head, kv_heads, G, scale, scratch, scratch_floats, s, whole, ml_out, ring, q8_out, gate_qg);
+        case 128: return launch_dense_dim<128>(q, kq8, vq8, pos, n, at, room, out, n_head, kv_heads, G, scale, scratch, scratch_floats, s, whole, ml_out, ring, q8_out, gate_qg);
+        case 256: return launch_dense_dim<256>(q, kq8, vq8, pos, n, at, room, out, n_head, kv_heads, G, scale, scratch, scratch_floats, s, whole, ml_out, ring, q8_out, gate_qg);
         default:  return false;
     }
 }
@@ -1123,9 +1248,10 @@ bool fdec_qsa_q8_int8tc_sm75(const float* q, Kvq8 kq8, Kvq8 vq8,
                              float* out, float* scratch, size_t scratch_floats,
                              int dim, int n_head, int kv_heads, int rows, float scale,
                              int ring, void* stream,
-                             int64_t pos, const long long* at, int hot_margin) {
+                             int64_t pos, const long long* at, int hot_margin,
+                             void* q8_out, const float* gate_qg) {
     if (!fdec_int8tc_available()) return false;
-    if (!q || !kq8.codes || !kq8.scales || !vq8.codes || !vq8.scales || !sel_ids || !sel_count || !out || !scratch) return false;
+    if (!q || !kq8.codes || !kq8.scales || !vq8.codes || !vq8.scales || !sel_ids || !sel_count || (!out && !q8_out) || !scratch) return false;
     if (rows <= 0 || rows > 16 || sel_cap <= 0 || kv_heads <= 0 || n_head <= 0 || (n_head % kv_heads) != 0) return false;
     if (rows == 1) return false;
     if (kq8.rs != vq8.rs || kq8.ss != vq8.ss) return false;
@@ -1133,9 +1259,9 @@ bool fdec_qsa_q8_int8tc_sm75(const float* q, Kvq8 kq8, Kvq8 vq8,
     if (G != 1 && G != 2 && G != 4 && G != 8) return false;
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
     switch (dim) {
-        case 64:  return launch_sparse_dim<64> (q, kq8, vq8, sel_ids, sel_cap, sel_count, out, scratch, scratch_floats, n_head, kv_heads, G, rows, scale, ring, s, pos, at, hot_margin);
-        case 128: return launch_sparse_dim<128>(q, kq8, vq8, sel_ids, sel_cap, sel_count, out, scratch, scratch_floats, n_head, kv_heads, G, rows, scale, ring, s, pos, at, hot_margin);
-        case 256: return launch_sparse_dim<256>(q, kq8, vq8, sel_ids, sel_cap, sel_count, out, scratch, scratch_floats, n_head, kv_heads, G, rows, scale, ring, s, pos, at, hot_margin);
+        case 64:  return launch_sparse_dim<64> (q, kq8, vq8, sel_ids, sel_cap, sel_count, out, scratch, scratch_floats, n_head, kv_heads, G, rows, scale, ring, s, pos, at, hot_margin, q8_out, gate_qg);
+        case 128: return launch_sparse_dim<128>(q, kq8, vq8, sel_ids, sel_cap, sel_count, out, scratch, scratch_floats, n_head, kv_heads, G, rows, scale, ring, s, pos, at, hot_margin, q8_out, gate_qg);
+        case 256: return launch_sparse_dim<256>(q, kq8, vq8, sel_ids, sel_cap, sel_count, out, scratch, scratch_floats, n_head, kv_heads, G, rows, scale, ring, s, pos, at, hot_margin, q8_out, gate_qg);
         default:  return false;
     }
 }
@@ -1148,10 +1274,10 @@ namespace strata::poly {
 bool fdec_int8tc_enabled() { return false; }
 bool fdec_int8tc_available() { return false; }
 bool fdec_q8_int8tc_sm75(const float*, Kvq8, Kvq8, int64_t, int, const long long*, int, float*,
-                         int, int, int, float, float*, size_t, void*, bool, float*, int) { return false; }
+                         int, int, int, float, float*, size_t, void*, bool, float*, int, void*, const float*) { return false; }
 bool fdec_qsa_q8_int8tc_sm75(const float*, Kvq8, Kvq8, const int32_t*, int, const int32_t*,
                              float*, float*, size_t, int, int, int, int, float, int, void*,
-                             int64_t, const long long*, int) { return false; }
+                             int64_t, const long long*, int, void*, const float*) { return false; }
 }  // namespace strata::poly
 
 #endif

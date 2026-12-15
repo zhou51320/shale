@@ -454,6 +454,10 @@ public:
         if (next_) return next_->has_sampled(i);
         return sampled_ok_ && i >= 0 && i < sampled_n_ && gpu_sample_.h_sampled && gpu_sample_.h_sampled[i] >= 0;
     }
+    bool sampled_penalized() const {
+        if (next_) return next_->sampled_penalized();
+        return sampled_penalized_;
+    }
     int32_t sampled(int i) const {
         if (next_) return next_->sampled(i);
         return gpu_sample_.h_sampled[i];
@@ -607,6 +611,9 @@ protected:
     virtual void on_read_done(int64_t pos0, int n) { (void) pos0; (void) n; }
     virtual void on_keep(int64_t pos0, int n) { (void) pos0; (void) n; }
     virtual void on_keep_replay(bool active) { (void) active; }
+    virtual bool gdn_pingpong_enabled() const { return false; }
+    virtual bool on_keep_fast(int n, int win) { (void) n; (void) win; return false; }
+    virtual void on_state_barrier() {}
     virtual void on_reset() {}
     /// Whether the model has a top-level output_norm.weight tensor (false for Qwen4, which uses output_hc_*).
     virtual bool has_output_norm() const { return true; }
@@ -760,6 +767,8 @@ protected:
     bool moe_left_persistent_ = false;
     bool moe_left_det_ = false;
     const float* moe_left_scale_ = nullptr;
+    bool moe_batch_gate_fuse_ = false;
+    const float* moe_shared_gate_ = nullptr;
     /// False: nothing on the host reads this call's router scores and experts' input (h_rl_, h_x_), so moe_router()
     /// leaves them on the card.
     virtual bool router_rows_to_host(int n) const {
@@ -789,6 +798,12 @@ protected:
     /// done with the layer when this is called.  save_state() is this for every layer; read() calls it for a
     /// layer when the layer gets to a checkpoint, which is before the layers after it do.
     virtual void save_layer(int il, int64_t pos, uint8_t* dst) = 0;
+    /// True if all state_n_ floats live in state_ and only extra_bytes() needs per-layer saving (enables async D2D->D2H).
+    virtual bool can_async_state_snap() const { return false; }
+    /// Non-state_ extra portion of save_layer() (used when state_ was snapshotted asynchronously).
+    virtual void save_extra_layer(int il, int64_t pos, uint8_t* dst) {
+        (void) il; (void) pos; (void) dst;
+    }
     /// The draft block's attention for n tokens from position `pos`.  xn_ and xq_ hold its normed input; ao_ gets
     /// its output, and the tokens leave their rows in its caches.  block_rows() only leaves the rows.
     virtual void block_attend(int64_t pos, int n) { (void) pos, (void) n; }
@@ -802,6 +817,12 @@ protected:
     /// Above 0: a call's whole pass (run()) is recorded as two graphs, the first of this many layers' runs, so that
     /// the card starts on it while the host launches the second.
     virtual int whole_first_layers() const { return 0; }
+    /// Shale v0.5 D4-3: true if begin_step() (e.g. PLE host lookup) can be deferred until after part 0 launches.
+    virtual bool defer_begin_step_after_first(int n) const { (void) n; return false; }
+    /// Shale v0.5 D4-3: called right after part 0 graph launches and before part 1 launches, overlapping host prep with Layer 0.
+    virtual void on_after_first_part(const int32_t* tokens, int n) { (void) tokens; (void) n; }
+    /// Shale v0.5 D4-3 fix: called right after a whole-pass graph (or direct replay) finishes launching on st_.
+    virtual void on_after_whole_pass() {}
     /// Whether layer `il` can participate in a whole-pass CUDA graph for `n` tokens at the current pos_.
     virtual bool layer_fixed_for_whole(int il, int n) const {
         (void) n;
@@ -861,6 +882,14 @@ protected:
     size_t card_state_bytes() const { return state_n_ * sizeof(float) + extra_bytes(); }
     /// Every expert of this engine's layers is in its cache.
     bool all_cached() const { return cached_ == n_moe_ * n_expert_; }
+    /// Whether card-side MoE routing/execution buffers (d_slots_, no --expert-gpu) are allocated.
+    bool card_slots_ready() const {
+#if !defined(STRATA_GPU_METAL)
+        return d_slots_ != nullptr && !ecard_;
+#else
+        return d_slots_ != nullptr;
+#endif
+    }
     /// The rows a call of n tokens leaves in r_, to h (pinned) for the next card's engine, which goes on from them.
     void hand_on(int64_t pos, int n, float* h);
     float* pass_rows(int n);
@@ -908,8 +937,37 @@ protected:
     const Image* image_at(int64_t row) const;
     bool input(int32_t token, int64_t row, float* dst) const;
     void embed_rows(const int32_t* tokens, int64_t pos, int n, float* rows) const;
+    void embed_rows_1stream(const int32_t* tokens, int64_t pos, int n, float* rows) const;
+    void embed_rows_1stream_f16(const int32_t* tokens, int64_t pos, int n, uint16_t* rows) const;
     void lin(const Dev& w, const float* x, float* y, int n, const void* xq = nullptr, int rows_per_x = 0);
     void lin_half(const Dev& w, const float* x, float* y, int n, const void* x_h, int rows_per_x = 0);
+    /// Prompt-path int8 linear product reusing an already quantized i8m buffer (0-ULP identical to Mmq::quantize+mul).
+    void lin_i8m(const Dev& w, const float* x, float* y, int n, const void* x_i8m, int rows_per_x = 0);
+    bool can_i8m_prompt(const Dev& w, int n) const;
+    void lin_xn_prompt(const Dev& w, float* y, int n);
+    void clear_xh_f16() { xh_f16_x_ = nullptr; xh_f16_n_ = 0; xh_f16_k_ = 0; xh_f16_off_ = 0; }
+    void clear_mq_i8m() { mq_i8m_x_ = nullptr; mq_i8m_n_ = 0; mq_i8m_k_ = 0; clear_xh_f16(); }
+    /// Top-aligned FP16 activation cache inside existing wf_ (64 MiB): w_f16 sits at [0, w_bytes), x_f16 at [total - x_aligned, total).
+    void* xh_f16_buf(size_t need_bytes, size_t w_bytes = 0, size_t* out_off = nullptr) const {
+        if (!wf_ || bf16_max_ == 0 || need_bytes == 0) return nullptr;
+        const size_t total     = bf16_max_ * sizeof(float);
+        const size_t x_aligned = (need_bytes + 255u) & ~size_t(255);
+        const size_t w_aligned = (w_bytes + 255u) & ~size_t(255);
+        if (w_aligned + x_aligned > total) return nullptr;
+        const size_t off = total - x_aligned;
+        if (out_off) *out_off = off;
+        return static_cast<uint8_t*>(static_cast<void*>(wf_)) + off;
+    }
+    bool can_fp16tc_prompt(const Dev& w, int n) const;
+    bool try_lin_fp16tc(const Dev& w, const float* x, float* y, int n, bool y_is_f16 = false);
+    static int pf_m4_fuse_mask();
+    static int pf_m6_opt_mask();
+    static int pf_m7_opt_mask();
+    static int pf_m8_opt_mask();
+    static int pf_m10_fp16tc_mask();
+    static int pf_m11_opt_mask();
+    static int pf_m13_opt_mask();
+    static int pf_m15_opt_mask();
     /// lin(w1 -> y1) and lin(w2 -> y2) of one input, in one launch where the two are Q8_0 of one shape.
     void lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, float* y2, int n, const void* xq);
     void lin_raw(const Dev& w, const float* x, float* y, int n, const void* xq, int rows_per_x, bool xq_is_half = false);
@@ -1293,6 +1351,7 @@ protected:
     kernels::GpuSampleState gpu_sample_;           ///< Arch 5B: GPU T > 0 full-vocab sampler (STRATA_GPU_SAMPLE=1)
     bool eval_sample_ = false;
     bool sampled_ok_ = false;
+    bool sampled_penalized_ = false;
     int sampled_n_ = 0;
     kernels::GpuSampleParams eval_sample_params_{};
     void* dense_soa_scratch_ = nullptr;            ///< transient <= 24 MiB GPU scratch for load-time in-place SoA repack
@@ -1439,6 +1498,10 @@ protected:
     int wlogits_rows_ = 0;
     uint8_t* h_state_ = nullptr;   ///< pinned: save_state()'s way to its caller's memory, and read()'s checkpoints'
     void* ev_saved_ = nullptr;     ///< marks read()'s copy of a checkpoint's state into one of them
+    void* d_state_snap_ = nullptr; ///< device snapshot buffer for async D2D->D2H overlap on rs_
+    size_t d_state_snap_bytes_ = 0;
+    void* ev_state_snap_ = nullptr; ///< marks completion of D2D state snapshot on st_
+    bool hr_ev_valid_ = false;      ///< true when ev_hr_ accurately tracks the last read of h_r_ on st_
     size_t h_state_bytes_ = 0;
     std::vector<uint8_t*> h_marks_;   ///< pinned: read()'s checkpoints' states after the first (mark_buffers())
     size_t h_mark_bytes_ = 0;         ///< the size of each of them
@@ -1474,7 +1537,15 @@ protected:
     void *mq_ = nullptr, *mq2_ = nullptr;                   ///< the rows quantized for the two products
     void* mqu_ = nullptr;   ///< the rows quantized for up's product, in a layer whose up is not gate's type
     void* mqx_ = nullptr;                                   ///< lin()'s tokens quantized for a product
+    size_t mq_bytes_ = 0;
     size_t mqx_bytes_ = 0;
+    const float* mq_i8m_x_ = nullptr;   ///< FP32 source currently valid as planar i8m inside mq_ (prompt path only)
+    int mq_i8m_n_ = 0;
+    int mq_i8m_k_ = 0;
+    const float* xh_f16_x_ = nullptr;   ///< FP32 source currently valid as FP16 in wf_ upper half (prompt BF16->FP16TC)
+    int xh_f16_n_ = 0;
+    int xh_f16_k_ = 0;
+    size_t xh_f16_off_ = 0;
     int32_t *tab_ = nullptr, *h_tab_ = nullptr;   ///< a layer's row tables, in VRAM and pinned
     int32_t* iota_ = nullptr;                     ///< 0, 1, 2, ...
     int32_t *d_ex_ = nullptr, *h_ex_ = nullptr;   ///< a prompt batch's rows' experts (ExpertScales), in VRAM and pinned

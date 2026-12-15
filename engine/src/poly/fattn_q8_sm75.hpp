@@ -38,6 +38,7 @@ bool fattn_q8_qsa_sm75(const float* q, Kvq8 kq8, Kvq8 vq8,
                        const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                        float* out, int dim, int n_head, int kv_heads, int rows, float scale,
                        int ring, void* stream,
-                       int64_t pos = 0, const long long* at = nullptr, int hot_margin = 16);
+                       int64_t pos = 0, const long long* at = nullptr, int hot_margin = 16,
+                       float* scratch_buf = nullptr, size_t scratch_floats = 0);
 
 }  // namespace strata::poly

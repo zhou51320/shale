@@ -153,6 +153,11 @@ void store_q8_at(const float* x, int8_t* codes, uint16_t* scales, int n, const l
 void store_q8_uva_ring(const float* x, int8_t* codes, uint16_t* scales, int8_t* h_codes, uint16_t* h_scales,
                        int n, int64_t pos, const long long* at, int rows, int ring, void* stream,
                        size_t rs = 0, size_t h_rs = 0);
+/// Shale v0.5 D6-B: Fused K+V warp-per-block coalesced Q8_0 write-through into VRAM hot ring + UVA host RAM.
+void store_q8_uva_ring_kv(const float* x_k, int8_t* k_codes, uint16_t* k_scales, int8_t* h_k_codes, uint16_t* h_k_scales,
+                          const float* x_v, int8_t* v_codes, uint16_t* v_scales, int8_t* h_v_codes, uint16_t* h_v_scales,
+                          int n, int64_t pos, const long long* at, int rows, int ring, void* stream,
+                          size_t rs = 0, size_t h_rs = 0);
 /// store_q8_at() for rows of different sequences: row r into codes[r] and scales[r] at the row at[2 * r] (step()'s
 /// pairs of position and turn).  Each row gets the bits a call of its own gives.  CUDA only.
 struct RowCaches {
@@ -301,8 +306,9 @@ bool route_rows_and_group_lpt_sm75(const float* logits, int n_expert, int n_used
                                    int32_t* ids, float* w, void* group_buf, void* zero_out, int n_embd,
                                    void* stream);
 /// acc[t] += sum over k < n_used of w[t * n_used + k] * x[t * n_used + k], for rows of n values: a token's
-/// weighted experts added to its row.
-void moe_sum(const float* x, const float* w, float* acc, int n, int n_used, int rows, void* stream);
+/// weighted experts added to its row. When acc_gate != nullptr, scales acc[t] by sigmoid(acc_gate[t]) first (0-ULP).
+void moe_sum(const float* x, const float* w, float* acc, int n, int n_used, int rows, void* stream,
+             const float* acc_gate = nullptr);
 /// acc = x * a, or acc += x * a when `add`.
 void axpy(const float* x, float a, float* acc, int n, bool add, void* stream);
 /// y = x for two runs of 4-byte words, n0 and n1 of them, in one launch.  Pinned host memory is the card's to read
@@ -582,7 +588,7 @@ void mul_softplus(float* acc, const float* g, int n, int rows, int g_stride, boo
 /// tokens to go back to (gdn_step too): `snaps` has a bit for each token that leaves it, and the states lie in
 /// the tokens' order, `stride` floats apart.
 void conv4_silu(const float* x, float* state, const float* w, float* out, int channels, int rows, void* stream,
-                float* snap = nullptr, size_t stride = 0, unsigned snaps = 0);
+                float* snap = nullptr, size_t stride = 0, unsigned snaps = 0, int in_stride = 0);
 /// LFM2's gated short convolution (llama.cpp's shortconv block between its two projections).  bcx: B, C and x of a
 /// token, `channels` values each, as the in_proj writes them.  out = C * conv3(B * x), `channels` values a token,
 /// a causal convolution of three taps w (3, channels).  state: the 2 B * x before the call a channel, oldest

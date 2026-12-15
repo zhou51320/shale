@@ -746,9 +746,14 @@ struct Session {
             repeats.reset();
             repeats.append(history.data(), history.size());
         }
-        const auto pick = [&](const float* logits) {
+        const auto pick = [&](const float* logits, bool already_penalized = false) {
             picked_from = logits;
             if (follow && r.produced < (int64_t) follow->size()) return (*follow)[(size_t) r.produced];
+            if (already_penalized) {
+                Sampling s_nopen = s;
+                s_nopen.penalty_last_n = 0;
+                return (int32_t) sampler.pick(logits, engine.n_vocab(), s_nopen, history, rng);
+            }
             return (int32_t) sampler.pick(logits, engine.n_vocab(), s, history, rng);
         };
         // Shows a token.  False when the answer ends with it.
@@ -779,7 +784,8 @@ struct Session {
                                  (s.penalty_repeat != 1.f || s.penalty_freq != 0.f || s.penalty_present != 0.f);
         const bool card_sample = !card_picks && !follow && !reads_logits && s.temperature > 0.f &&
                                  engine.gpu_sample_ready();
-        const bool use_spec_reject = card_sample && !has_penalty && engine.supports_spec_reject();
+        const bool gpu_pen_v05 = strata::kernels::gpu_penalty_v05_enabled();
+        const bool use_spec_reject = card_sample && (!has_penalty || gpu_pen_v05) && engine.supports_spec_reject();
         engine.clear_draft_spec();
         std::uniform_real_distribution<float> udist(0.0f, 1.0f);
         auto next_u = [&]() -> float {
@@ -788,9 +794,9 @@ struct Session {
         };
         std::vector<int32_t> pen_ids_buf, pen_cnt_buf;
         std::unordered_map<int32_t, int> pen_seen;
-        auto arm_gpu_sample = [&](int n_rows, int n_draft_slots = 0) -> bool {
+        auto arm_gpu_sample = [&](int n_rows, int n_draft_slots = 0, const int32_t* win_toks = nullptr) -> bool {
             if (!card_sample || n_rows < 1 || n_rows > 8) return false;
-            if (has_penalty && n_rows > 1) return false;   // exact per-row sliding history fallback
+            if (has_penalty && n_rows > 1 && (!gpu_pen_v05 || !win_toks)) return false;   // exact per-row sliding history fallback
             strata::kernels::GpuSampleParams gp{};
             gp.temperature = s.temperature;
             gp.top_p = s.top_p;
@@ -806,13 +812,29 @@ struct Session {
                 gp.n_draft_slots = n_draft_slots;
             }
             if (has_penalty) {
-                const size_t n = s.penalty_last_n < 0 ? history.size() : std::min(history.size(), (size_t) s.penalty_last_n);
+                const size_t H = history.size();
+                const int L = s.penalty_last_n;
+                const size_t n_win = L < 0 ? H : std::min(H, (size_t) L);
                 pen_seen.clear();
-                for (size_t i = history.size() - n; i < history.size(); ++i) {
+                for (size_t i = H - n_win; i < H; ++i) {
                     const int32_t id = history[i];
                     if (id >= 0 && id < engine.n_vocab()) ++pen_seen[id];
                 }
-                if (pen_seen.size() > 2048) return false;
+                if (n_rows > 1 && win_toks) {
+                    for (int rr = 1; rr < n_rows; ++rr) {
+                        const int32_t add_id = win_toks[rr];
+                        gp.win_add[rr - 1] = add_id;
+                        if (add_id >= 0 && add_id < engine.n_vocab()) pen_seen.try_emplace(add_id, 0);
+                        int32_t drop_id = -1;
+                        if (L > 0 && H + (size_t) rr > (size_t) L) {
+                            const size_t drop_idx = H + (size_t) rr - 1 - (size_t) L;
+                            drop_id = (drop_idx < H) ? history[drop_idx] : win_toks[1 + (drop_idx - H)];
+                        }
+                        gp.win_drop[rr - 1] = drop_id;
+                    }
+                }
+                const size_t max_pen = gpu_pen_v05 ? (size_t) strata::kernels::kGpuSampleMaxPen : size_t(2048);
+                if (pen_seen.size() > max_pen) return false;
                 pen_ids_buf.clear(); pen_cnt_buf.clear();
                 for (const auto& [id, c] : pen_seen) {
                     pen_ids_buf.push_back(id);
@@ -948,7 +970,8 @@ struct Session {
                     engine.eval(&t, 1, true);
                     kept.read(&t, 1);
                     t = card_picks ? engine.picked(0)
-                                   : (engine.has_sampled(0) ? engine.sampled(0) : pick(engine.logits()));
+                                   : (engine.has_sampled(0) ? engine.sampled(0)
+                                                            : pick(engine.logits(), engine.sampled_penalized()));
                     policy.observe(false, 1, 0, 0, count(1, 1));
                     continue;
                 }
@@ -962,7 +985,7 @@ struct Session {
                         engine.fuse_draft_next();
                 } else {
                     const int spec_slots = (use_spec_reject && ask && !use.lookup) ? std::min(n_d, use.t - 1) : 0;
-                    (void) arm_gpu_sample(use.t, spec_slots);
+                    (void) arm_gpu_sample(use.t, spec_slots, w);
                 }
                 engine.window(w, use.t);
                 // logits_of(i) is what follows w[i].  A guess that is what was picked has been through the model
@@ -970,11 +993,13 @@ struct Session {
                 int right = 0;
                 bool more = true;
                 t = card_picks ? engine.picked(0)
-                               : (engine.has_sampled(0) ? engine.sampled(0) : pick(engine.logits_of(0)));
+                               : (engine.has_sampled(0) ? engine.sampled(0)
+                                                        : pick(engine.logits_of(0), engine.sampled_penalized()));
                 while (right < use.t - 1 && t == w[right + 1] && (more = show(t))) {
                     ++right;
                     t = card_picks ? engine.picked(right)
-                                   : (engine.has_sampled(right) ? engine.sampled(right) : pick(engine.logits_of(right)));
+                                   : (engine.has_sampled(right) ? engine.sampled(right)
+                                                                : pick(engine.logits_of(right), engine.sampled_penalized()));
                 }
                 engine.keep(right + 1);
                 kept.read(w, right + 1);

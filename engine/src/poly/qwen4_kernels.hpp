@@ -15,35 +15,68 @@ namespace strata::poly {
 
 /// Per-stream RMSNorm over [rows, hc, n_embd] with weights w_norm [hc * n_embd].
 /// When xq != nullptr (requires n_embd % 32 == 0), also quantizes xn to Q8_1 blocks in the same launch.
+/// When i8m_xq != nullptr (requires xq == nullptr, n_embd == 2048), fuses 0-ULP i8m planar quantization directly.
 void q4_gr_norm_quant(const float* r, const float* w_norm, float* xn, void* xq,
-                      int n_embd, int hc, int rows, float eps, void* stream);
+                      int n_embd, int hc, int rows, float eps, void* stream, void* i8m_xq = nullptr);
 
 /// Residual scatter write in place on r [rows, hc * n_embd]:
 ///   r[t, c, d] += block_out[t, d] * (2.0f * sigmoid(inject[t, c] / hc)).
 void q4_gr_write(float* r, const float* block_out, const float* inject,
                  int n_embd, int hc, int rows, void* stream);
 
-/// Fused residual write of the previous sub-layer + per-stream RMSNorm of the next sub-layer + optional Q8_1 quant.
-/// Updates r in place, writes xn [rows, hc * n_embd], and (when xq != nullptr) Q8_1 blocks of xn into xq.
+/// Fused residual write of the previous sub-layer + per-stream RMSNorm of the next sub-layer + optional Q8_1/i8m quant.
+/// Updates r in place, writes xn [rows, hc * n_embd], and optionally quantizes xn into xq (Q8_1) or i8m_xq (i8m planar).
 void q4_gr_write_norm_quant(float* r, const float* block_out, const float* prev_inject,
                             const float* w_norm, float* xn, void* xq,
-                            int n_embd, int hc, int rows, float eps, void* stream);
+                            int n_embd, int hc, int rows, float eps, void* stream, void* i8m_xq = nullptr);
 
 /// Splits merged down+inject projection output [rows, hc_lr + hc] into:
 ///   lo[t, k]     = silu(in[t, k] / hc),   k in [0, hc_lr)
 ///   inject[t, c] = in[t, hc_lr + c],      c in [0, hc)
 /// When lo_xq != nullptr (requires hc_lr % 32 == 0), also quantizes lo to Q8_1 blocks in the same launch.
+/// When lo_i8m != nullptr (requires lo_xq == nullptr, hc_lr % 32 == 0), also quantizes lo to planar i8m (0-ULP).
+/// When lo_i8m != nullptr, lo may be nullptr to skip writing unused FP32 lo.
 void q4_gr_split_silu_quant(const float* lo_inj, float* lo, void* lo_xq, float* inject,
-                            int hc_lr, int hc, int rows, void* stream);
+                            int hc_lr, int hc, int rows, void* stream, void* lo_i8m = nullptr);
 
-/// In-place silu(lo / hc) over [rows, hc_lr], with optional fused Q8_1 quantization into lo_xq.
-void q4_gr_silu_quant(float* lo, void* lo_xq, int hc_lr, int hc, int rows, void* stream);
+/// In-place silu(lo / hc) over [rows, hc_lr], with optional fused Q8_1 (lo_xq) or planar i8m (lo_i8m) quantization.
+void q4_gr_silu_quant(float* lo, void* lo_xq, int hc_lr, int hc, int rows, void* stream, void* lo_i8m = nullptr);
+
+/// Returns true if the active CUDA device supports sm_75+ fused GR up + gate_mean + i8m kernel.
+bool q4_gr_up_gate_mean_i8m_sm75_supported();
+
+/// M11: Fused optional residual write + per-stream RMSNorm writing FP16 xn_f16 [rows, 4, 2048] directly (half DRAM
+/// write, zero i8m quant) + L1-resident 4-row inject dot product partials [rows, 4, 4] from Q8_0 dual-plane SoA.
+void q4_gr_norm_f16_inj4(float* r, const float* block_out, const float* prev_inject,
+                         const float* w_norm, void* xn_f16,
+                         const void* w_down_inject_q8_soa, int total_n_out, int hc_lr,
+                         float* inj_part, int n_embd, int hc, int rows, float eps, void* stream,
+                         bool block_out_is_f16 = false);
+
+/// M11: Coalesced FP16 dequantization of rows [row_start, row_start + n_rows) from a Q8_0 Dual-Plane SoA matrix.
+void q4_q8_soa_dequant_rows_f16(const void* w_soa, int n_in, int total_n_out, int row_start, int n_rows,
+                                uint16_t* dst_f16, void* stream);
+
+/// M11: SiLU(lo / hc) -> planar i8m (no FP32 write-back) + deterministic 4-stream reduction of inj_part -> inject.
+void q4_gr_silu_i8m_inj4(const float* lo, const float* inj_part, void* lo_i8m, float* inject,
+                         int hc_lr, int hc, int rows, void* stream);
+
+/// Turing sm_75+ fused prompt-path GR up (Q8_0 dual-plane SOA=2, K=256) + gated stream mean (hc=4) + optional 0-ULP
+/// planar i8m quantization of mixed + optional FP16 copy of mixed (for BF16->FP16 Tensor Core cache).
+/// Eliminates the entire [rows, hc * n_embd] FP32 gr_gate_ DRAM round-trip. When xn_is_f16 is true, reads FP16 xn.
+bool q4_gr_up_gate_mean_i8m_sm75(const void* w_up, const void* lo_i8m, const void* xn,
+                                 float* mixed, void* mixed_i8m,
+                                 int n_embd, int hc, int hc_lr, int rows, void* stream,
+                                 void* mixed_f16 = nullptr, bool xn_is_f16 = false,
+                                 bool write_f32 = true);
 
 /// Gated stream mean over [rows, hc, n_embd]:
 ///   mixed[t, d] = (1 / hc) * sum_c xn[t, c, d] * sigmoid(gate[t, c, d]).
 /// When mixed_xq != nullptr (requires n_embd % 32 == 0), also quantizes mixed to Q8_1 blocks in the same launch.
+/// When mixed_i8m != nullptr (requires mixed_xq == nullptr, n_embd == 2048, hc == 4), fuses 0-ULP i8m quantization.
 void q4_gr_gate_mean_quant(const float* xn, const float* gate, float* mixed, void* mixed_xq,
-                           int n_embd, int hc, int rows, void* stream);
+                           int n_embd, int hc, int rows, void* stream, void* mixed_i8m = nullptr,
+                           bool vec4_sm75 = false);
 
 // ---- 2. PLE N-gram Engram (blk.1) ----
 
@@ -114,7 +147,8 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
                    const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                    float* out, float* part_buf, size_t part_floats,
                    int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
-                   int64_t pos = 0, const long long* at = nullptr, int hot_margin = 16);
+                   int64_t pos = 0, const long long* at = nullptr, int hot_margin = 16,
+                   void* q8_out = nullptr, const float* gate_qg = nullptr, bool* q8_fused_done = nullptr);
 /// P3 QSA-PA: q8_0 -> per-kvh contiguous FP16 pool dequant (cells [0,ncells)) and steps scatter.
 void q4_qsa_pa_dequant(const int8_t* codes, const uint16_t* scales, uint16_t* pool, int n_kv, int dim, int ncells, void* stream);
 void q4_qsa_pa_steps(const int32_t* counts, int32_t* steps, int n, void* stream);
@@ -134,6 +168,49 @@ void q4_mtp_eh_concat(const float* e, const float* h, const float* w_enorm, cons
 void q4_split_2d(const float* in, float* out_a, float* out_b, int na, int nb, int rows, void* stream);
 
 // ---- 5. Fused GDN Decode (conv4+SiLU+L2+gates, register state update, strided sigmoid output+Q8_1) ----
+
+/// Shale v0.5 D3: GDN zero-snapshot ping-pong + lightweight replay switch (env STRATA_GDN_V05, default 1 on sm_75, 0 = off).
+bool q4_gdn_v05_enabled();
+
+/// Shale v0.5 D4: host-GPU bubble & graph overhead control mask (env STRATA_D4_V05, default 15 on CUDA, 0 = off).
+/// bit0(1): single-graph indirect GDN ping-pong bank swap (reclaims ~150 MiB VRAM + 28 ms capture)
+/// bit1(2): 1x embed float4 broadcast + fused at_ copy + zero-memcpy gpu_sample tail
+/// bit2(4): first-layer-first whole graph split (hides PLE lookup + 39-layer GraphLaunch behind Layer 0)
+/// bit3(8): cudaDeviceScheduleSpin low-latency sync when cpu_share == 0
+int q4_d4_v05_mask();
+
+/// Shale v0.5 D4-1: stream-ordered 1-int device write (0-spill, compute-engine safe).
+void q4_set_i32(int* dst, int val, void* stream);
+
+/// Shale v0.5 D4-1: Single-graph indirect ping-pong fused GDN decode (reads bank from *d_bank).
+void q4_gdn_decode_fused_pp_ind(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
+                                float* past, float* qkv_log, float* alpha_log, float* beta_log,
+                                const float* dt, const float* a, float* s_bank0, float* s_bank1,
+                                const int* d_bank, bool windowed_swap,
+                                const float* o_norm, float* out, void* out_xq, int s_dim, int v_heads,
+                                int k_heads, int rows, float eps, void* stream, float* snap_past,
+                                size_t past_stride, unsigned snaps_past);
+
+/// Shale v0.5 D3: Zero-snapshot ping-pong fused GDN decode (reads s_in, writes s_out, zero state snapshots).
+void q4_gdn_decode_fused_pp(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
+                            float* past, float* qkv_log, float* alpha_log, float* beta_log,
+                            const float* dt, const float* a, const float* s_in, float* s_out,
+                            const float* o_norm, float* out, void* out_xq, int s_dim, int v_heads,
+                            int k_heads, int rows, float eps, void* stream, float* snap_past,
+                            size_t past_stride, unsigned snaps_past);
+
+/// Shale v0.5 D3: Single-launch all-layer 0-ULP GDN state replay for partial speculative acceptance (1 <= n_replay < win).
+void q4_gdn_replay_all_layers(const float* qkv_log, const float* alpha_log, const float* beta_log,
+                              float* const* s_ptrs, int n_gdn, int max_win, int s_dim, int v_heads,
+                              int k_heads, int n_replay, void* stream);
+
+/// Shale v0.5 D3: Single-launch vectorized restore of tiny conv states (ple_hist + 30x B.past) from small_snap.
+void q4_restore_small_snap(float* const* dst_ptrs, const float* src_snap,
+                           size_t ple_n, size_t past_n, int n_gdn, void* stream);
+
+/// Shale v0.5 D3: Single-launch vectorized copy of all GDN state matrices between ping-pong banks.
+void q4_gdn_copy_bank(float* const* dst_ptrs, float* const* src_ptrs,
+                      int n_gdn, size_t s_n, void* stream);
 
 /// Fused Qwen4 GDN decode path for merged qkv_gate [rows, conv_dim + d_inner] and beta_alpha [rows, 2 * v_heads]:
 /// replaces 2x q4_split_2d + conv4_silu + gdn_norm + gdn_gates + gdn_state + gdn_out + Q8_1 quant (8 launches -> 3).
@@ -192,6 +269,29 @@ void q4_moe_combine_gr_write(float* r, const float* fo, const float* sg, const f
                              const float* inject, float* tap_out, int64_t tap_stride,
                              int n_embd, int n_used, int hc, int rows, void* stream);
 
+/// Shale v0.5 D2: control mask for GR/SharedExp kernel fusion (env STRATA_GR_V05, default 15 = all on, 0 = off).
+/// bit0(1): fused single-kernel Q8_0 SoA TC GR Down (eliminates gr_down_tc_epilogue + covers M=1..8)
+/// bit1(2): fused deferred MoE persistent GR write + next-layer GR RMSNorm+Q8_1
+/// bit2(4): multi-CTA float4 vectorized GR gate_mean + Q8_1 (fixes grid=1 bottleneck in MTP/Q4_K GR)
+/// bit3(8): fused SharedExp Q8_0 SoA gate+up+SwiGLU+Q8_1 (eliminates standalone swiglu_clamp_q8_1)
+int q4_gr_v05_mask();
+
+/// Shale v0.5 D6-B: control mask for under-saturated sm_75 decode kernels (env STRATA_D6B_V05, default 7, 0 = off).
+/// bit0(1): fused K+V warp-per-block store_q8_uva_ring_kv
+/// bit1(2): high-occupancy Split-KV for fdec_int8tc (multi_dense & 1tile)
+/// bit2(4): fused fdec_int8tc_reduce + sigmoid gate + Q8_1 quantization
+int q4_d6b_v05_mask();
+
+/// Shale v0.5 D2-2: fused persistent MoE finalize + shared expert gate + GR write + next-layer GR RMSNorm (+ Q8_1).
+void q4_moe_persistent_gr_write_norm_quant(float* r, const float* fo, const float* sg, const void* moe_acc,
+                                           const float* prev_inject, const float* w_norm, float* xn, void* xq,
+                                           int n_embd, int hc, int rows, float eps, bool det_int32, void* stream);
+
+/// Shale v0.5 D2-4: fused SharedExp Dual-Plane Q8_0 SoA gate+up GEMV + SwiGLU clamp + Q8_1 quantization.
+bool q4_shexp_q8_soa_swiglu_q8_1(const void* w_gate_soa, const void* w_up_soa, const void* x_q8_1,
+                                 float* h_scratch, void* out_q8_1, unsigned* q8_cnt,
+                                 int n_in, int n_out, int rows, float limit, void* stream);
+
 /// Shale v0.3: fused persistent MoE reduction finalize (DET_INT32 * 2^-20 or FP32) + shared expert gate + GR tail write.
 /// Eliminates the standalone DET_INT32 finalize launch and cuts MoE read traffic by 8x vs q4_moe_combine_gr_write!
 void q4_moe_persistent_gr_write(float* r, const float* fo, const float* sg, const void* moe_acc,
@@ -202,6 +302,15 @@ void q4_moe_persistent_gr_write(float* r, const float* fo, const float* sg, cons
 /// Bitwise identical to mul_sigmoid(att, qg + head_dim, head_dim, rows * n_head, 2 * head_dim, false) followed by
 /// native_quantize_q8_1(att, q8, n_head * head_dim, rows).
 void q4_mul_sigmoid_q8_1(const float* att, const float* qg, void* q8, int head_dim, int n_head, int rows, void* stream);
+
+/// Fused prompt-path attention output gate (att * sigmoid(qg + head_dim)) + 0-ULP planar i8m quantization (128-bit float4).
+/// Bitwise identical to mul_sigmoid + i8m_quantize4_kernel; optionally skips writing unused FP32 att when write_att == false.
+void q4_mul_sigmoid_i8m(float* att, const float* qg, void* out_i8m, int head_dim, int n_head, int rows,
+                        bool write_att, void* stream);
+
+/// M10 bit2: Fused prompt-path attention output gate + FP16 output directly into xh_f16 buffer (128-bit float4).
+void q4_mul_sigmoid_f16(float* att, const float* qg, void* out_f16, int head_dim, int n_head, int rows,
+                        bool write_att, void* stream);
 #endif
 
 }  // namespace strata::poly

@@ -1,10 +1,14 @@
 {
-  "_comment": "Shale v0.3.5 Hardware-Verified Preset for Modded RTX 2080 Ti 22GB (sm_75). Replace /path/to/... placeholders before launching.",
+  "_comment": "Shale v0.5 Hardware-Verified Preset for Modded RTX 2080 Ti 22GB (sm_75, 7400 MHz MEM / +90 MHz GR). Replace /path/to/... placeholders before launching.",
   "exe": "./build-shale-sm75/strata-poly",
   "model": "/path/to/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-abliterated-00001-of-00002.gguf",
   "tokenizer": "/path/to/qwen4/tokenizer",
   "host": "127.0.0.1",
   "port": 8080,
+  "sampling": {
+    "temperature": 0.7,
+    "top_p": 0.9
+  },
   "env": {
     "STRATA_PF_I8MMA_TURING": "1",
     "STRATA_Q8_V70": "1",
@@ -20,7 +24,14 @@
     "STRATA_TAIL_GRAPH": "1",
     "STRATA_Q6K_IMMA_ALLM": "1",
     "STRATA_DENSE_SPLITK4": "1",
-    "STRATA_QSA_INDEX_OPT": "1"
+    "STRATA_QSA_INDEX_OPT": "1",
+    "STRATA_DENSE_V05": "1",
+    "STRATA_GR_V05": "15",
+    "STRATA_GDN_V05": "1",
+    "STRATA_D4_V05": "15",
+    "STRATA_MOE_V05": "1",
+    "STRATA_D6B_V05": "7",
+    "STRATA_GPU_PENALTY_V05": "1"
   },
   "args": [
     "--kv", "q8_0",

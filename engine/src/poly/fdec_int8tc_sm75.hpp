@@ -26,7 +26,8 @@ bool fdec_q8_int8tc_sm75(const float* q, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n,
                          const long long* at, int room, float* out,
                          int dim, int n_head, int kv_heads, float scale,
                          float* scratch, size_t scratch_floats, void* stream,
-                         bool whole = false, float* ml_out = nullptr, int ring = 0);
+                         bool whole = false, float* ml_out = nullptr, int ring = 0,
+                         void* q8_out = nullptr, const float* gate_qg = nullptr);
 
 /// QSA Sparse Q8_0 Flash-Decode for rows in {1..16}, dim in {64, 128, 256}, gqa_ratio in {1, 2, 4, 8}.
 /// Reads per-token selected cell list `sel_ids[qi * sel_cap + 0..sel_count[qi]-1]` directly on-device
@@ -39,6 +40,7 @@ bool fdec_qsa_q8_int8tc_sm75(const float* q, Kvq8 kq8, Kvq8 vq8,
                              float* out, float* scratch, size_t scratch_floats,
                              int dim, int n_head, int kv_heads, int rows, float scale,
                              int ring, void* stream,
-                             int64_t pos = 0, const long long* at = nullptr, int hot_margin = 16);
+                             int64_t pos = 0, const long long* at = nullptr, int hot_margin = 16,
+                             void* q8_out = nullptr, const float* gate_qg = nullptr);
 
 }  // namespace strata::poly
