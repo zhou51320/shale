@@ -21,6 +21,8 @@ on:
       - 'tools/run_qwen4_server.sh'
       - 'tools/test_prepare_qwen4_draft_vocab.py'
       - 'tools/test_qwen4_server_config.py'
+      - 'config/**'
+      - 'run-qwen4iq3.sh'
   workflow_dispatch:
 
 permissions:
@@ -78,7 +80,7 @@ jobs:
           set -euo pipefail
           out="$GITHUB_WORKSPACE/shale-sm75-ubuntu24.04-cuda13-offline"
           rm -rf "$out"
-          mkdir -p "$out"/{engine,lib,python/bin,python/lib,python-packages,terminal,tools,presets,model-data}
+          mkdir -p "$out"/{engine,lib,python/bin,python/lib,python-packages,terminal,tools,presets,config,model-data}
 
           install -m 755 build-sm75/strata-poly "$out/engine/strata-poly"
           install -m 755 build-vision-sm75/bin/strata-vision "$out/engine/strata-vision"
@@ -90,6 +92,9 @@ jobs:
           install -m 644 tools/configure_qwen4_server.py "$out/tools/configure_qwen4_server.py"
           install -m 644 tools/test_prepare_qwen4_draft_vocab.py "$out/tools/test_prepare_qwen4_draft_vocab.py"
           install -m 644 tools/test_qwen4_server_config.py "$out/tools/test_qwen4_server_config.py"
+          install -m 755 run-qwen4iq3.sh "$out/run-qwen4iq3.sh"
+          install -m 755 start.sh "$out/start.sh"
+          install -m 644 config/qwen4-iq3-s-vision.json "$out/config/qwen4-iq3-s-vision.json"
           cp -a terminal/tools "$out/terminal/tools"
           cp -a terminal/strata_cli "$out/terminal/strata_cli"
           cp -a terminal/serve "$out/terminal/serve"

@@ -1,0 +1,48 @@
+{
+  "_comment": "Edit model, tokenizer, draft vocabulary, and vision paths for this machine. The launcher reads this file without regenerating it.",
+  "exe": "engine/strata-poly",
+  "cwd": ".",
+  "model": "/path/to/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+  "tokenizer": "model-data/tokenizer",
+  "host": "127.0.0.1",
+  "port": 8080,
+  "log": "model-data/shale-engine.log",
+  "env": {
+    "STRATA_PF_I8MMA_TURING": "1",
+    "STRATA_Q8_V70": "1",
+    "STRATA_GDN_MMA_TURING": "1",
+    "STRATA_DECODE_GRAPH_SM75": "1",
+    "STRATA_DECODE_KERNELS_SM75": "1",
+    "STRATA_DECODE_P3_SM75": "1",
+    "STRATA_LMHEAD_PRUNE_SM75": "1",
+    "STRATA_PF_SM75_COMPACT": "1",
+    "STRATA_DECODE_V02_SM75": "1",
+    "STRATA_UVA_QSA": "1",
+    "STRATA_SPEC_REJECT": "1",
+    "STRATA_TAIL_GRAPH": "1",
+    "STRATA_Q6K_IMMA_ALLM": "1",
+    "STRATA_DENSE_SPLITK4": "1",
+    "STRATA_QSA_INDEX_OPT": "1",
+    "STRATA_GDN_MMA": "1"
+  },
+  "args": [
+    "--model", "/path/to/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+    "--kv", "q8_0",
+    "--kv-resident", "131072",
+    "--max-context", "524288",
+    "--prompt-batch", "2048",
+    "--lookup", "3",
+    "--window", "8",
+    "--vram-pool",
+    "--expert-swaps", "0",
+    "--cpu-share", "0",
+    "--draft-vocab-file", "model-data/qwen4-draft-131072-enzh.bin"
+  ],
+  "vision": {
+    "exe": "engine/strata-vision",
+    "mmproj": "/path/to/mmproj-Qwen4-35B-A3B-BF16.gguf",
+    "model": "/path/to/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+    "gpu": true,
+    "max_tokens": 1024
+  }
+}

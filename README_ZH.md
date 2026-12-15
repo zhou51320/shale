@@ -63,6 +63,17 @@
 
 ## 快速编译、生成 131K 双语草稿词表与运行（`sm_75` Turing）
 
+### 固定配置启动（离线包）
+
+离线包提供 `config/qwen4-iq3-s-vision.json` 和 `run-qwen4iq3.sh`。先编辑 JSON 中的 `model`、`args` 里的 `--model`、`vision.mmproj` 和 `vision.gpu`；启动脚本只读取该文件，不会重写配置或启动参数：
+
+```bash
+cd /path/to/shale-sm75-ubuntu24.04-cuda13-offline
+./run-qwen4iq3.sh config/qwen4-iq3-s-vision.json
+```
+
+纯文本模式可复制一份 JSON，删除 `vision` 节并保留 `--model`、`--draft-vocab-file`；CPU 视觉模式把 `vision.gpu` 改为 `false`。模型文件仍放在你自己的模型目录，`model-data/` 只保存 tokenizer、草稿词表和日志。
+
 ### 1. 编译（`sm_75`）
 ```bash
 cmake -S engine -B build-shale-sm75 \
