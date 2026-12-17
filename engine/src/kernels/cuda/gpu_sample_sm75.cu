@@ -420,6 +420,7 @@ gpu_sample_select_kernel(const float* __restrict__ cand_val, const int32_t* __re
     if (tid == 0) {
         int keep = (top_k > 0 && top_k < cnt) ? top_k : cnt;
         const float max_l = s_val[0];
+        bool need_fallback = false;
 
         if (top_p < 1.0f && keep > 1) {
             double denom = 0.0;
@@ -431,58 +432,76 @@ gpu_sample_select_kernel(const float* __restrict__ cand_val, const int32_t* __re
             if (denom > 0.0) {
                 double cum = 0.0;
                 int new_keep = keep;
+                bool reached_top_p = false;
                 for (int i = 0; i < keep; ++i) {
                     cum += exp(double(s_val[i] - max_l)) / denom;
                     if (cum >= double(top_p)) {
                         new_keep = i + 1;
+                        reached_top_p = true;
                         break;
                     }
                 }
+                if (top_k == 0 && !reached_top_p && cnt < n_vocab) {
+                    need_fallback = true;
+                }
                 keep = new_keep;
+            }
+        } else if (top_k == 0 && top_p < 1.0f && cnt < n_vocab) {
+            const double denom = double(sum_exp[row]);
+            if (denom > 0.0 && (1.0 / denom) < double(top_p)) {
+                need_fallback = true;
             }
         }
 
-        if (min_p > 0.0f && keep > 1) {
+        if (!need_fallback && min_p > 0.0f && keep > 1) {
             const float floor_l = max_l + logf(min_p);
             int new_keep = 1;
             while (new_keep < keep && s_val[new_keep] >= floor_l) ++new_keep;
+            if (top_k == 0 && top_p >= 1.0f && new_keep == cnt && cnt < n_vocab) {
+                need_fallback = true;
+            }
             keep = new_keep;
         }
 
-        const float inv_t = 1.0f / temperature;
-        double sum_p = 0.0;
-        for (int i = 0; i < keep; ++i) {
-            const float p = float(exp(double((s_val[i] - max_l) * inv_t)));
-            s_val[i] = p;
-            sum_p += double(p);
-        }
-
-        int qcnt = 0;
-        if (try_spec && sum_p > 0.0) {
-            const DraftDistSlot& ds = draft_slots[row];
-            if (ds.count > 0 && ds.count <= kSpecMaxCand && ds.draft_prob > 0.0f) {
-                qcnt = ds.count;
-                s_draft_id   = ds.draft_id;
-                s_draft_prob = ds.draft_prob;
-            }
-        }
-        s_qcnt = qcnt;
-        s_keep = keep;
-        s_inv_sum_p = (sum_p > 0.0) ? float(1.0 / sum_p) : 0.0f;
-        s_pd = 0.0f;
-
-        if (qcnt == 0) {
-            const double target = double(u_row) * sum_p;
-            double acc = 0.0;
-            int chosen = keep - 1;
+        if (need_fallback) {
+            s_qcnt = 0;
+            out_tokens[row] = -1;
+        } else {
+            const float inv_t = 1.0f / temperature;
+            double sum_p = 0.0;
             for (int i = 0; i < keep; ++i) {
-                acc += double(s_val[i]);
-                if (acc >= target) {
-                    chosen = i;
-                    break;
+                const float p = float(exp(double((s_val[i] - max_l) * inv_t)));
+                s_val[i] = p;
+                sum_p += double(p);
+            }
+
+            int qcnt = 0;
+            if (try_spec && sum_p > 0.0) {
+                const DraftDistSlot& ds = draft_slots[row];
+                if (ds.count > 0 && ds.count <= kSpecMaxCand && ds.draft_prob > 0.0f) {
+                    qcnt = ds.count;
+                    s_draft_id   = ds.draft_id;
+                    s_draft_prob = ds.draft_prob;
                 }
             }
-            out_tokens[row] = s_id[chosen];
+            s_qcnt = qcnt;
+            s_keep = keep;
+            s_inv_sum_p = (sum_p > 0.0) ? float(1.0 / sum_p) : 0.0f;
+            s_pd = 0.0f;
+
+            if (qcnt == 0) {
+                const double target = double(u_row) * sum_p;
+                double acc = 0.0;
+                int chosen = keep - 1;
+                for (int i = 0; i < keep; ++i) {
+                    acc += double(s_val[i]);
+                    if (acc >= target) {
+                        chosen = i;
+                        break;
+                    }
+                }
+                out_tokens[row] = s_id[chosen];
+            }
         }
     }
     __syncthreads();

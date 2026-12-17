@@ -65,16 +65,16 @@ def main() -> int:
     env["HF_HUB_OFFLINE"] = env["TRANSFORMERS_OFFLINE"] = "1"
     env["PYTHONHASHSEED"] = "0"
     subprocess.run([str(helper), str(model), str(vocab)], check=True, env=env, capture_output=True, text=True)
-    if vocab.stat().st_size != 131_072 * 4:
+    if vocab.stat().st_size != 80_512 * 4:
         raise SystemExit(f"wrong draft vocab size: {vocab.stat().st_size}")
     ids = [item[0] for item in struct.iter_unpack("<i", vocab.read_bytes())]
-    if len(set(ids)) != 131_072 or min(ids) < 0 or max(ids) >= 132_000:
-        raise SystemExit("draft vocab does not contain 131,072 unique in-range IDs")
+    if len(set(ids)) != 80_512 or min(ids) < 0 or max(ids) >= 132_000:
+        raise SystemExit("draft vocab does not contain 80,512 unique in-range IDs")
     if not cjk_ids.issubset(ids):
-        raise SystemExit("the cjk-hybrid vocabulary did not retain all fixture Chinese tokens")
+        raise SystemExit("the bilingual-balanced vocabulary did not retain all fixture Chinese tokens")
     if json.loads((work / "tokenizer/tokenizer.json").read_text())['pre'] != "qwen4":
         raise SystemExit("the extracted tokenizer pre-tokenizer did not match Qwen4")
-    print("offline IQ3_S tokenizer extraction and 131K vocabulary: PASS")
+    print("offline IQ3_S tokenizer extraction and wave-aligned 80,512 vocabulary: PASS")
     return 0
 
 

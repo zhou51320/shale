@@ -202,17 +202,75 @@ struct CgroupScan {
 };
 
 // `dirs` runs from the top visible group down to the process's own.  False when a file that is there cannot be used.
+bool fast_host_mem_probe() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_DECODE_BUBBLE_V06");
+        if (v != nullptr && v[0] != '\0') return (std::atoi(v) & 2) != 0;
+        return true;
+    }();
+    return on;
+}
+
+bool read_meminfo_avail_total(std::istream& meminfo, std::optional<uint64_t>& avail, std::optional<uint64_t>& total) {
+    avail.reset();
+    total.reset();
+    std::string line;
+    bool avail_dup = false, total_dup = false;
+    while (std::getline(meminfo, line)) {
+        const bool is_avail = line.rfind("MemAvailable:", 0) == 0;
+        const bool is_total = !is_avail && line.rfind("MemTotal:", 0) == 0;
+        if (!is_avail && !is_total) continue;
+        std::istringstream fields(line);
+        std::string key, value, unit, extra;
+        if (!(fields >> key >> value >> unit) || unit != "kB" || (fields >> extra)) {
+            if (is_avail) return false;
+            total.reset();
+            total_dup = true;
+            continue;
+        }
+        uint64_t kb = 0;
+        const auto parsed = std::from_chars(value.data(), value.data() + value.size(), kb);
+        if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() ||
+            kb > std::numeric_limits<uint64_t>::max() / 1024) {
+            if (is_avail) return false;
+            total.reset();
+            total_dup = true;
+            continue;
+        }
+        const uint64_t bytes = kb * 1024;
+        if (is_avail) {
+            if (avail_dup || avail) return false;
+            avail = bytes;
+            avail_dup = true;
+        } else {
+            if (total_dup || total) {
+                total.reset();
+                total_dup = true;
+            } else {
+                total = bytes;
+            }
+        }
+    }
+    if (meminfo.bad() || (meminfo.fail() && !meminfo.eof())) return false;
+    return avail.has_value();
+}
+
 bool scan_levels(const std::vector<fs::path>& dirs, const char* const* limit_names, size_t n_limits,
-                 const char* current_name, bool v1, CgroupScan& out) {
+                 const char* current_name, bool v1, CgroupScan& out, bool need_root_credit) {
+    const bool fast_probe = fast_host_mem_probe();
     for (size_t i = 0; i < dirs.size(); ++i) {
         const Value current = read_value(dirs[i] / current_name);
         std::vector<Value> limits;
         for (size_t k = 0; k < n_limits; ++k) limits.push_back(read_value(dirs[i] / limit_names[k]));
         bool unusable = current.kind == Value::bad || current.kind == Value::max;
         bool finite_limit = false;
+        bool has_usable_limit = false;
         for (const Value& v : limits) {
             unusable = unusable || v.kind == Value::bad;
-            finite_limit = finite_limit || v.kind == Value::number;
+            if (v.kind == Value::number) {
+                finite_limit = true;
+                if (!(v1 && v.n >= (1ull << 62))) has_usable_limit = true;
+            }
         }
         if (unusable) return false;
         if (current.kind == Value::absent) {
@@ -220,7 +278,8 @@ bool scan_levels(const std::vector<fs::path>& dirs, const char* const* limit_nam
             continue;                          // no memory controller at this level (e.g. the host's root group)
         }
         out.any_files = true;
-        const CacheCredit credit = reclaimable_cache(dirs[i], current.n, v1);
+        const bool need_stat = !fast_probe || has_usable_limit || (i == 0 && need_root_credit);
+        const CacheCredit credit = need_stat ? reclaimable_cache(dirs[i], current.n, v1) : CacheCredit{};
         if (i == 0) { out.root_current = current.n; out.root_credit = credit.inactive; }
         for (const Value& v : limits) {
             if (v.kind != Value::number) continue;
@@ -255,7 +314,7 @@ bool group_dirs(const fs::path& root, const std::string& group, std::vector<fs::
     return true;
 }
 
-bool scan_cgroups(const MemoryProbePaths& paths, CgroupScan& out) {
+bool scan_cgroups(const MemoryProbePaths& paths, CgroupScan& out, bool need_root_credit) {
     std::optional<std::string> v2_group, v1_group;
     std::ifstream groups(paths.self_cgroup);
     if (!groups) {
@@ -276,12 +335,12 @@ bool scan_cgroups(const MemoryProbePaths& paths, CgroupScan& out) {
     if (v2_group) {
         if (!group_dirs(paths.cgroup_root, *v2_group, dirs)) return false;
         static const char* const names[] = {"memory.max", "memory.high"};
-        if (!scan_levels(dirs, names, 2, "memory.current", false, out)) return false;
+        if (!scan_levels(dirs, names, 2, "memory.current", false, out, need_root_credit)) return false;
     }
     if (!out.any_files && v1_group) {   // cgroup v1: the memory controller's own tree
         if (!group_dirs(fs::path(paths.cgroup_root) / "memory", *v1_group, dirs)) return false;
         static const char* const names[] = {"memory.limit_in_bytes"};
-        if (!scan_levels(dirs, names, 1, "memory.usage_in_bytes", true, out)) return false;
+        if (!scan_levels(dirs, names, 1, "memory.usage_in_bytes", true, out, need_root_credit)) return false;
     }
     return true;
 }
@@ -376,17 +435,24 @@ void set_memory_limit_bytes(uint64_t bytes) { g_memory_limit_bytes.store(bytes, 
 uint64_t memory_limit_bytes() { return g_memory_limit_bytes.load(std::memory_order_relaxed); }
 
 std::optional<HostMemoryReading> sample_host_memory(const MemoryProbePaths& paths, uint64_t explicit_limit) {
-    std::ifstream avail_file(paths.meminfo);
-    if (!avail_file) return {};
-    std::optional<uint64_t> available = conversation_mem_available(avail_file);
-    if (!available) return {};
+    std::optional<uint64_t> available;
+    std::optional<uint64_t> total;
+    if (fast_host_mem_probe()) {
+        std::ifstream meminfo_file(paths.meminfo);
+        if (!meminfo_file) return {};
+        if (!read_meminfo_avail_total(meminfo_file, available, total)) return {};
+    } else {
+        std::ifstream avail_file(paths.meminfo);
+        if (!avail_file) return {};
+        available = conversation_mem_available(avail_file);
+        if (!available) return {};
+        std::ifstream total_file(paths.meminfo);
+        if (total_file) total = meminfo_kb_bytes(total_file, "MemTotal:");
+    }
     if (const uint64_t arc = zfs_arc_reclaimable_bytes(paths.zfs_arcstats); arc > 0)   // #5519: the ZFS ARC gives its share back
         available = *available > std::numeric_limits<uint64_t>::max() - arc ? std::numeric_limits<uint64_t>::max() : *available + arc;
-    std::ifstream total_file(paths.meminfo);
-    std::optional<uint64_t> total;
-    if (total_file) total = meminfo_kb_bytes(total_file, "MemTotal:");
     CgroupScan cg;
-    if (!scan_cgroups(paths, cg)) {
+    if (!scan_cgroups(paths, cg, explicit_limit != 0)) {
         // Without an operator cap the cgroup files are only an extra: the guard falls back to MemAvailable alone (what
         // 0.1.41 used), once-warned.  With a cap the usage cannot be told, so the sample stays unknown.
         if (explicit_limit != 0) return {};

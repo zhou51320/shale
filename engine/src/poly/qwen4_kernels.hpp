@@ -311,6 +311,60 @@ void q4_mul_sigmoid_i8m(float* att, const float* qg, void* out_i8m, int head_dim
 /// M10 bit2: Fused prompt-path attention output gate + FP16 output directly into xh_f16 buffer (128-bit float4).
 void q4_mul_sigmoid_f16(float* att, const float* qg, void* out_f16, int head_dim, int n_head, int rows,
                         bool write_att, void* stream);
+
+/// Shale v0.6 512K long-context prefill control mask (env STRATA_PF_512K_V06, default 1 on CUDA, 0 = off).
+/// bit0(1): 2048-batch QSA full-wave launch + coalesced cold-block UVA dedup/staging into shared VRAM pool.
+/// bit1(2): opt-in FP16 B.idx_pool storage (saves 352 MiB VRAM & halves score bandwidth; 0-ULP on FP16-TC prefill).
+int q4_pf_512k_v06_mask();
+
+/// Shale v0.6 512K bit1: FP16 variants of QSA indexer pool store & score (0-ULP on sm_75 FP16-TC prefill).
+struct Q4IdxSeqsF16 {
+    static constexpr int kMax = Q4IdxSeqs::kMax;
+    float* raw_ring[kMax] = {};
+    uint16_t* pool[kMax] = {};
+};
+void q4_idx_store_pool_f16(const float* idx_kraw, const float* w_k_norm, float* idx_raw_ring, uint16_t* idx_pool_f16,
+                           int idx_dim, int idx_block, int n_rot, float theta_scale, int sections,
+                           int64_t pos, int64_t turn0, int rows, float eps, void* stream,
+                           const long long* at = nullptr, const int32_t* block_axes = nullptr);
+void q4_idx_store_pool_seqs_f16(const float* idx_kraw, const float* w_k_norm, const Q4IdxSeqsF16& seqs,
+                                const long long* at, int idx_dim, int idx_block, int n_rot, float theta_scale,
+                                int sections, int rows, float eps, void* stream);
+void q4_qsa_score_f16(const float* idx_q, const uint16_t* idx_pool_f16, float* score, int score_stride,
+                      int max_blocks, int idx_heads, int idx_dim, int idx_block,
+                      int64_t pos, int rows, void* stream, const long long* at = nullptr);
+
+/// Shale v0.6 512K: Mark active cold blocks [0, hot_lo) across `rows` tokens, compute exclusive block prefix sum
+/// into `blk_map`, compact unique block indices into `blk_list[0..min(U, cap_blocks))`, and write total U to `*d_total_u`.
+void q4_qsa_cold_dedup(const int32_t* sel_ids, const int32_t* sel_count, int sel_cap, int rows,
+                       int hot_lo, int idx_block,
+                       int32_t* blk_map, int32_t* blk_list, int cap_blocks,
+                       int32_t* cta_sums, int32_t* d_total_u, void* stream);
+
+/// Shale v0.6 512K: Coalesced PCIe burst gather of `n_blocks` unique cold Q8_0 KV blocks into shared VRAM stage
+/// and strictly order-preserving in-place remap of cold cell IDs (< hot_lo) in `sel_ids`.
+void q4_qsa_cold_gather_remap(int32_t* sel_ids, const int32_t* sel_count, int sel_cap, int rows,
+                              int hot_lo, int idx_block,
+                              const int32_t* blk_map, const int32_t* blk_list, int n_blocks,
+                              const int8_t* h_kc, const uint16_t* h_ks, const int8_t* h_vc, const uint16_t* h_vs,
+                              int8_t* dst_kc, uint16_t* dst_ks, int8_t* dst_vc, uint16_t* dst_vs,
+                              int kv_stride, int sc_stride, void* stream);
+
+/// Shale v0.6 512K long-context decode control mask (env STRATA_DEC_512K_V06, default 3 on CUDA, 0 = off).
+/// bit0(1): 0-extra-VRAM per-layer GPU cross-step cold-block cache (CUDA-Graph safe, 0-ULP).
+/// bit1(2): 15-bit focused-range QSA Top-K p12 binning + vectorized fallback (eliminates 512K cand_cnt overflow).
+int q4_dec_512k_v06_mask();
+
+/// Shale v0.6 512K Decode: GPU-resident set-associative cold-block lookup, miss fill (coalesced PCIe burst),
+/// and in-place 0x40000000-flagged remap of `sel_ids`. Fixed-grid, zero CPU sync, 100% CUDA Graph capturable.
+void q4_qsa_dec_cache_lookup_fill(int32_t* sel_ids, const int32_t* sel_count, int sel_cap, int rows,
+                                  int top_blocks, int idx_block,
+                                  int64_t pos, const long long* at, int hot_margin, int ring,
+                                  int32_t* dec_tags, uint32_t* dec_rr, int n_sets, int ways, int layer_slot_base,
+                                  int32_t* miss_blk, int32_t* miss_slot, int miss_cap, int32_t* d_n_miss,
+                                  const int8_t* h_kc, const uint16_t* h_ks, const int8_t* h_vc, const uint16_t* h_vs,
+                                  int8_t* dst_kc, uint16_t* dst_ks, int8_t* dst_vc, uint16_t* dst_vs,
+                                  int kv_stride, int sc_stride, void* stream);
 #endif
 
 }  // namespace strata::poly

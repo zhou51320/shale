@@ -1495,21 +1495,45 @@ template <int GU_T, int DN_T, bool DET_INT32>
 void launch_persistent_s8(const void* const* table, size_t down_offset, const MoeLptGroups* grp,
                           const float* wts, const Q81Blk* xq, float clamp_limit, int n_tokens, int n_used,
                           void* out_buf, cudaStream_t st) {
+    static const int cta_mode = [] {
+        const char* v = std::getenv("STRATA_MOE_CTA_V06");
+        if (v != nullptr && v[0] != '\0') return std::atoi(v);
+        return 1;
+    }();
+    static int cached_sms[64] = {};
+    int sm_count = 68;
 #if !defined(__HIPCC__)
     static bool carveout_set[64] = {};
     int dev = 0;
-    if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64 && !carveout_set[dev]) {
-        (void) cudaFuncSetAttribute(persistent_slice_fused_moe_s8_kernel<GU_T, DN_T, DET_INT32>,
-                                    cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        carveout_set[dev] = true;
+    if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
+        if (cached_sms[dev] <= 0) {
+            int nsm = 68;
+            if (cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && nsm > 0)
+                cached_sms[dev] = nsm;
+            else
+                cached_sms[dev] = 68;
+        }
+        sm_count = cached_sms[dev];
+        if (!carveout_set[dev]) {
+            (void) cudaFuncSetAttribute(persistent_slice_fused_moe_s8_kernel<GU_T, DN_T, DET_INT32>,
+                                        cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            carveout_set[dev] = true;
+        }
     }
 #endif
-    // Graph-capture-safe dynamic CTA sizing (matches Probe 2 v7 optimum on 68-SM TU102):
-    //   n_tokens == 1 (U <= 8, <= 64 tasks)    ->  64 CTA
-    //   n_tokens 2..4 (10 < U <= 34)           -> 136 CTA (2 blk/SM)
-    //   n_tokens 5..8 (U > 34, ~400 tasks)     -> 272 CTA (4 blk/SM)
-    // Extra CTAs when U*8 < n_ctas immediately exit on first atomicAdd >= total_tasks.
-    const int n_ctas = (n_tokens <= 1) ? std::min(64, n_used * 8) : (n_tokens <= 4) ? 136 : 272;
+    // Shale v0.6 universal SM-aware persistent CTA sizing (STRATA_MOE_CTA_V06=1 default; =0 reverts to v0.5):
+    //   M=1       -> min(sm_count, n_used*8)  (1 CTA/SM)
+    //   M=2..6    -> 2 * sm_count             (2 CTAs/SM: eliminates 4-CTA/SM L2/DRAM/atomic thrashing cliff at M=5..6)
+    //   M=7..8    -> 3 * sm_count             (3 CTAs/SM: avoids 4-CTA/SM cliff while hiding latency at large U)
+    int n_ctas;
+    if (cta_mode == 0) {
+        n_ctas = (n_tokens <= 1) ? std::min(64, n_used * 8) : (n_tokens <= 4) ? 136 : 272;
+    } else if (cta_mode == 2) {
+        n_ctas = (n_tokens <= 1) ? std::min(sm_count, n_used * 8) : (2 * sm_count);
+    } else {
+        n_ctas = (n_tokens <= 1) ? std::min(sm_count, n_used * 8)
+               : (n_tokens <= 6) ? (2 * sm_count) : (3 * sm_count);
+    }
     persistent_slice_fused_moe_s8_kernel<GU_T, DN_T, DET_INT32><<<n_ctas, dim3(32, 4), 0, st>>>(
         table, down_offset, grp, wts, xq, clamp_limit, n_used,
         DET_INT32 ? nullptr : reinterpret_cast<float*>(out_buf),

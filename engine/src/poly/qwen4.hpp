@@ -47,6 +47,9 @@ protected:
     void on_keep_replay(bool active) override;
     bool gdn_pingpong_enabled() const override;
     bool on_keep_fast(int n, int win) override;
+    bool keep_bank_copy(void** dst_dev, const void** src_host) const override;
+    void clear_keep_bank_pending() override;
+    void flush_keep_bank_pending() override;
     void on_state_barrier() override;
     void on_reset() override;
     void set_df2_active(bool on) override;
@@ -170,7 +173,7 @@ private:
         Dev wq, wk, wv, q_norm, k_norm;
         Dev idx_q_proj, idx_k_proj, idx_q_norm, idx_k_norm;
         float* idx_raw_ring = nullptr;   ///< seq_alloc: 32 * idx_dim floats
-        float* idx_pool = nullptr;       ///< kv_alloc: idx_dim floats per idx_block rows
+        void*  idx_pool = nullptr;       ///< kv_alloc/seq_alloc: idx_dim (FP16 if idx_pool_f16_ else FP32) per idx_block rows
         uint16_t* keys = nullptr;
         uint16_t* vals = nullptr;
         int8_t*   k_codes = nullptr;
@@ -195,6 +198,7 @@ private:
         block_q4_0* h_v_q4 = nullptr;
         int next_attn = -1;
         int basin_layer = -1;
+        int cold_cache_layer = -1; ///< Shale v0.6 512K Decode: partition index [0..n_uva_qsa) inside cold_k_codes_
         int64_t h_kv_synced = 0;   ///< rows [0..h_kv_synced) already mirrored to h_* host KV buffers
         bool ring_wrapped = false; ///< true once store_ring() has written past kv_ring()
     };
@@ -245,7 +249,7 @@ private:
     void attn_run_stream(Block& B, int il, int64_t pos, int n);
     void attn_stream_dense(Block& B, int il, int64_t pos, int n, const float* q, float* out);
     void attn_stream_qsa(Block& B, int il, int64_t pos, int n, const float* q, float* out,
-                         const float* idx_q = nullptr, const float* idx_pool = nullptr);
+                         const float* idx_q = nullptr, const void* idx_pool = nullptr);
     void attn_basinkv(Block& B, int il, int64_t pos, int n);
     void attn_basinkv_exact(Block& B, int64_t pos, int n, const float* q, float* out);
     void attn_piece(const float* q, const uint16_t* kc, const uint16_t* vc, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n,
@@ -374,6 +378,37 @@ private:
     void* h_qsa_ks_ = nullptr;
     void* h_qsa_vs_ = nullptr;
 
+    // Shale v0.6 512K: Batch-coalesced cold KV staging pool (shared across all QSA layers, STRATA_PF_512K_V06)
+    bool idx_pool_f16_ = false;
+    size_t idx_pool_elem_bytes() const { return idx_pool_f16_ ? sizeof(uint16_t) : sizeof(float); }
+
+    int8_t* cold_k_codes_ = nullptr;
+    uint16_t* cold_k_scales_ = nullptr;
+    int8_t* cold_v_codes_ = nullptr;
+    uint16_t* cold_v_scales_ = nullptr;
+    int32_t* cold_blk_map_ = nullptr;
+    int32_t* cold_blk_list_ = nullptr;
+    int32_t* cold_cta_sums_ = nullptr;
+    int32_t* cold_total_u_ = nullptr;
+    int32_t* h_cold_u_ = nullptr;
+    int cold_stage_cap_rows_ = 0;
+    int cold_blk_map_cap_ = 0;
+
+    // Shale v0.6 512K Decode: 0-extra-VRAM per-layer GPU cross-step cold-block cache (aliases cold_stage + cold_blk_map_)
+    bool dec_cold_cache_ready_ = false;
+    bool dec_cold_cache_needs_clear_ = true;
+    int64_t dec_cache_max_pos_ = 0;
+    int dec_cache_sets_ = 0;
+    int dec_cache_ways_ = 0;
+    int dec_cache_layer_slots_ = 0;
+    int dec_cache_tags_n_ = 0;
+    int dec_cache_rr_n_ = 0;
+    int32_t* dec_cache_tags_ = nullptr;
+    uint32_t* dec_cache_rr_ = nullptr;
+    int32_t* dec_cache_miss_blk_ = nullptr;
+    int32_t* dec_cache_miss_slot_ = nullptr;
+    void maybe_clear_dec_cold_cache(int64_t cur_pos);
+
     // Opt-in BasinKV sparse KV-cache offload & lookahead prefetch (--basinkv)
     std::unique_ptr<BasinKvPool> basinkv_;
     uint16_t* basin_stage_k_ = nullptr;
@@ -411,6 +446,8 @@ private:
     float** d_gdn_s_ptrs_[2] = {nullptr, nullptr};
     float** d_small_dst_ptrs_ = nullptr;
     int* d_gdn_bank_ = nullptr;
+    int* h_gdn_bank_ = nullptr;
+    bool gdn_bank_pending_ = false;
 };
 
 }  // namespace strata::poly

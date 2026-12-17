@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shale v0.5 Preset: NVIDIA Tesla T4 16GB (sm_75, 320 GB/s, 70W TDP)
+# Shale v0.6 Preset: NVIDIA Tesla T4 16GB (sm_75, 320 GB/s, 70W TDP)
 # Status: VRAM-BUDGET REFERENCE PRESET (not locally benchmarked on physical T4 hardware)
 #
 # Memory Budget Notes (16 GiB VRAM):
@@ -13,7 +13,7 @@ set -euo pipefail
 
 SHALE_BIN="${SHALE_BIN:-./build-shale-sm75/strata-poly}"
 MODEL_PATH="${MODEL_PATH:-/path/to/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-abliterated-00001-of-00002.gguf}"
-DRAFT_VOCAB="${DRAFT_VOCAB:-/path/to/qwen4-draft-131072-enzh.bin}"
+DRAFT_VOCAB="${DRAFT_VOCAB:-/path/to/qwen4-draft-80512-bilingual.bin}"
 
 export STRATA_PF_I8MMA_TURING=1
 export STRATA_Q8_V70=1
@@ -37,6 +37,13 @@ export STRATA_D4_V05=15
 export STRATA_MOE_V05=1
 export STRATA_D6B_V05=7
 export STRATA_GPU_PENALTY_V05=1
+export STRATA_PF_LONGCTX_V06=3
+export STRATA_MOE_CTA_V06=1
+export STRATA_PF_512K_V06=1
+export STRATA_DHQ4_FINALIZE_FAST=1
+export STRATA_DECODE_BUBBLE_V06=15
+export STRATA_DEC_512K_V06=3
+export STRATA_BF16_GEMV_V06=3
 
 # Default non-greedy sampling avoids long-context greedy loops; pass --temperature 0 for deterministic runs.
 exec "${SHALE_BIN}" \

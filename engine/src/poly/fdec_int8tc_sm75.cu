@@ -123,6 +123,10 @@ struct UvaQsaDecParams {
     const uint16_t* hKs;
     const int8_t* hVc;
     const uint16_t* hVs;
+    const int8_t* cKc;
+    const uint16_t* cKs;
+    const int8_t* cVc;
+    const uint16_t* cVs;
     size_t h_kv_stride;
     size_t h_sc_stride;
     int ring_mask;
@@ -159,7 +163,10 @@ __device__ __forceinline__ void load_v_transposed_u4(
             }
             if (row_idx >= 0) {
                 if constexpr (HYBRID_UVA) {
-                    if (row_idx >= hot_lo) {
+                    if (row_idx & 0x40000000) {
+                        const int cr = row_idx & 0x3fffffff;
+                        v[j] = *reinterpret_cast<const uint4*>(uva.cVc + (size_t) cr * uva.h_kv_stride + (size_t) kv_h * D + d16 * 16);
+                    } else if (row_idx >= hot_lo) {
                         const int rr = row_idx & uva.ring_mask;
                         v[j] = *reinterpret_cast<const uint4*>(Vc + (size_t) rr * kv_stride + (size_t) kv_h * D + d16 * 16);
                     } else {
@@ -213,7 +220,10 @@ __device__ __forceinline__ void load_v_transposed_u4(
         float sc_val = 0.0f;
         if (row_idx >= 0) {
             if constexpr (HYBRID_UVA) {
-                if (row_idx >= hot_lo) {
+                if (row_idx & 0x40000000) {
+                    const int cr = row_idx & 0x3fffffff;
+                    sc_val = h16_to_f32(uva.cVs[(size_t) cr * uva.h_sc_stride + (size_t) kv_h * SB + sb]);
+                } else if (row_idx >= hot_lo) {
                     const int rr = row_idx & uva.ring_mask;
                     sc_val = h16_to_f32(Vs[(size_t) rr * sc_stride + (size_t) kv_h * SB + sb]);
                 } else {
@@ -377,7 +387,10 @@ fdec_int8tc_1tile_kernel(
             uint4 v;
             if (row_idx >= 0) {
                 if constexpr (HYBRID_UVA) {
-                    if (row_idx >= hot_lo) {
+                    if (row_idx & 0x40000000) {
+                        const int cr = row_idx & 0x3fffffff;
+                        v = *reinterpret_cast<const uint4*>(uva.cKc + (size_t) cr * uva.h_kv_stride + (size_t) kv_h * D + d0);
+                    } else if (row_idx >= hot_lo) {
                         const int rr = row_idx & uva.ring_mask;
                         v = *reinterpret_cast<const uint4*>(Kc + (size_t) rr * kv_stride + (size_t) kv_h * D + d0);
                     } else {
@@ -404,7 +417,10 @@ fdec_int8tc_1tile_kernel(
             float sc_val = 0.0f;
             if (row_idx >= 0) {
                 if constexpr (HYBRID_UVA) {
-                    if (row_idx >= hot_lo) {
+                    if (row_idx & 0x40000000) {
+                        const int cr = row_idx & 0x3fffffff;
+                        sc_val = h16_to_f32(uva.cKs[(size_t) cr * uva.h_sc_stride + (size_t) kv_h * SB + sb]);
+                    } else if (row_idx >= hot_lo) {
                         const int rr = row_idx & uva.ring_mask;
                         sc_val = h16_to_f32(Ks[(size_t) rr * sc_stride + (size_t) kv_h * SB + sb]);
                     } else {
@@ -1168,6 +1184,7 @@ bool launch_sparse_dim(const float* q, Kvq8 kq8, Kvq8 vq8,
         const size_t h_sc_stride = kq8.h_ss ? kq8.h_ss : (h_kv_stride >> 5);
         const UvaQsaDecParams uva{
             kq8.h_codes, kq8.h_scales, vq8.h_codes, vq8.h_scales,
+            kq8.c_codes, kq8.c_scales, vq8.c_codes, vq8.c_scales,
             h_kv_stride, h_sc_stride, ring - 1, std::max(16, hot_margin)
         };
         fdec_int8tc_1tile_kernel<D, true, true><<<dim3(n_splits, kv_heads, rows), 128, 0, s>>>(

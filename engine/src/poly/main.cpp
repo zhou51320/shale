@@ -541,6 +541,8 @@ struct Session {
     std::vector<int32_t> eos;
     CacheFlags flags;
     std::shared_ptr<strata::core::HostRamPressurePolicy> ram_policy;
+    strata::core::HostRamPressurePolicy::Clock::time_point last_safe_ram_poll_{};
+    bool has_safe_ram_poll_ = false;
     Conversations<Engine> kept;   // the conversation in the engine, and the parked ones
     Sampler sampler;
     std::mt19937_64 rng{std::random_device{}()};
@@ -595,13 +597,29 @@ struct Session {
     void maybe_shrink_host_ram(bool force = false) {
         if (!ram_policy || ram_policy->soft_floor_bytes() == 0) return;
         const Clock::time_point now = Clock::now();
+        static const bool backoff_on = [] {
+            const char* v = std::getenv("STRATA_DECODE_BUBBLE_V06");
+            if (v != nullptr && v[0] != '\0') return (std::atoi(v) & 2) != 0;
+            return true;
+        }();
+        if (!force && backoff_on && has_safe_ram_poll_ &&
+            (now - last_safe_ram_poll_ < std::chrono::milliseconds(2000)))
+            return;
         if (!ram_policy->should_poll(now, force)) return;
         const auto avail = strata::core::available_host_bytes();
         const auto decision = ram_policy->evaluate(now, avail, force);
         if (!decision.under_pressure) {
+            const uint64_t floor = ram_policy->soft_floor_bytes();
+            if (backoff_on && avail && *avail >= floor * 4u) {
+                has_safe_ram_poll_ = true;
+                last_safe_ram_poll_ = now;
+            } else {
+                has_safe_ram_poll_ = false;
+            }
             engine.note_host_ram_ok();
             return;
         }
+        has_safe_ram_poll_ = false;
         const size_t eng_freed = engine.shrink_host_ram();
         const size_t evicted = kept.evict_to_ram_budget(ram_policy->soft_floor_bytes());
         if (eng_freed > 0 && evicted == 0) {

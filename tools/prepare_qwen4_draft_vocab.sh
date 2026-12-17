@@ -1,6 +1,6 @@
 #!/bin/sh
 # Extract the exact Qwen4 tokenizer from a local GGUF shard and build Shale's
-# compact 131K EN+ZH draft vocabulary. This script uses only files in the
+# compact, wave-aligned 80,512-entry EN+ZH draft vocabulary. This script uses only files in the
 # offline bundle; it never contacts Hugging Face, ModelScope, or the network.
 set -eu
 
@@ -9,7 +9,7 @@ usage() {
 Usage: tools/prepare_qwen4_draft_vocab.sh MODEL-IQ3_S-00001-of-00002.gguf [OUTPUT.bin]
 
 The first GGUF shard contains the tokenizer metadata. The default output is
-<bundle>/model-data/qwen4-draft-131072-enzh.bin. The original model and its
+<bundle>/model-data/qwen4-draft-80512-bilingual.bin. The original model and its
 second PLE/ngram shard stay in their existing local directory. The extracted
 tokenizer is kept at <bundle>/model-data/tokenizer for the API server.
 EOF
@@ -23,7 +23,7 @@ fi
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 model=$(CDPATH= cd -- "$(dirname -- "$1")" && pwd -P)/$(basename -- "$1")
-out=${2:-"$root/model-data/qwen4-draft-131072-enzh.bin"}
+out=${2:-"$root/model-data/qwen4-draft-80512-bilingual.bin"}
 mkdir -p "$(dirname -- "$out")" "$root/model-data"
 
 if [ ! -f "$model" ]; then
@@ -56,12 +56,13 @@ trap 'rm -rf "$work"' EXIT HUP INT TERM
 
 "$root/python/bin/python3.12" -S "$root/terminal/tools/strata_tokenizer.py" --gguf "$model" --out "$work"
 "$root/python/bin/python3.12" -S "$root/tools/build_draft_vocab.py" \
-  --k 131072 --mode cjk-hybrid --tokenizer "$work/tokenizer" --out "$work/draft.bin"
+  --k 80512 --mode bilingual-balanced --wave-align 2176 \
+  --tokenizer "$work/tokenizer" --out "$work/draft.bin"
 
-expected_bytes=$((131072 * 4))
+expected_bytes=$((80512 * 4))
 actual_bytes=$(wc -c < "$work/draft.bin" | tr -d '[:space:]')
 if [ "$actual_bytes" -ne "$expected_bytes" ]; then
-  echo "error: expected a 131,072-entry int32 vocabulary ($expected_bytes bytes); got $actual_bytes bytes" >&2
+  echo "error: expected an 80,512-entry int32 vocabulary ($expected_bytes bytes); got $actual_bytes bytes" >&2
   exit 1
 fi
 mv "$work/draft.bin" "$out"

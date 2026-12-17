@@ -1824,6 +1824,9 @@ void Engine::metal_invalidate_graphs() {
         l.card = -1;
     }
     passes_.clear();
+    clear_fast_graph_caches();
+    st_synced_ = false;
+    dr_buf_synced_ = false;
     step_passes_.clear();
     step_used_.clear();   // (destroyed with graphs_ above)
     rec_made_.clear();
@@ -2032,6 +2035,9 @@ void Engine::park_bound() {
     q.heads.resize(layers_.size());
     for (size_t il = 0; il < layers_.size(); ++il) q.heads[il] = std::exchange(layers_[il].heads, {});
     q.passes = std::exchange(passes_, {});
+    clear_fast_graph_caches();
+    st_synced_ = false;
+    dr_buf_synced_ = false;
     q.tail = std::exchange(tail_, nullptr);
     q.tail_picks = std::exchange(tail_picks_, nullptr);
     // The fp16 twin of the int8 caches is the sequence's too (Gemma 4's --kv int8).
@@ -2057,6 +2063,9 @@ void Engine::take_bound(int s) {
     ++images_set_;
     for (size_t il = 0; il < layers_.size() && il < q.heads.size(); ++il) layers_[il].heads = std::exchange(q.heads[il], {});
     passes_ = std::exchange(q.passes, {});
+    clear_fast_graph_caches();
+    st_synced_ = false;
+    dr_buf_synced_ = false;
     tail_ = std::exchange(q.tail, nullptr);
     tail_picks_ = std::exchange(q.tail_picks, nullptr);
     // The fp16 twin of the int8 caches (Gemma 4's --kv int8) comes back with the sequence it belongs to.
@@ -5334,6 +5343,8 @@ void Engine::save_profile() const {
 
 void Engine::reset() {
     OnCard here(device_, split_);
+    st_synced_ = false;
+    dr_buf_synced_ = false;
     ck(cudaMemsetAsync(state_, 0, state_n_ * sizeof(float), cs(st_)), "reset");
     pos_ = 0;
     ahead_pos_ = -1;
@@ -5459,6 +5470,8 @@ void Engine::load_state(const uint8_t* src, int64_t pos) {
     h2d(state_, src, state_n_ * sizeof(float));
     ck(cudaStreamSynchronize(cs(st_)), "load state");
     load_extra(src + state_n_ * sizeof(float), pos);
+    st_synced_ = false;
+    dr_buf_synced_ = false;
     pos_ = pos;
     ahead_pos_ = -1;
     if (next_) next_->load_state(src + card_state_bytes(), pos);
@@ -9711,13 +9724,32 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     }
 }
 
-// The rows a recorded attention launch is sized for, for n tokens from pos(): the power of two from 1024 that
-// holds their rows and the ones before them, or the context if that is less.  room_key() numbers the sizes.
-int Engine::room(int n) const { return (int) std::min<int64_t>(int64_t(1024) << room_key(n), opt_.max_context); }
+int Engine::decode_bubble_v06_mask() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP)
+    return 0;
+#else
+    static const int mask = [] {
+        const char* v = std::getenv("STRATA_DECODE_BUBBLE_V06");
+        if (v != nullptr && v[0] != '\0') return std::atoi(v);
+        return 15;
+    }();
+    return mask;
+#endif
+}
+
+// The rows a recorded attention launch is sized for, for n tokens from pos(): the power of two from 1024 (or 2048
+// under STRATA_DECODE_BUBBLE_V06 & 1) that holds their rows and the ones before them, or the context if that is less.
+int Engine::room(int n) const {
+    const int64_t base =
+        ((decode_bubble_v06_mask() & 1) && (opt_.kv_resident <= 0 || opt_.kv_resident >= 2048)) ? 2048 : 1024;
+    return (int) std::min<int64_t>(base << room_key(n), opt_.max_context);
+}
 
 int Engine::room_key(int n) const {
+    const int64_t base =
+        ((decode_bubble_v06_mask() & 1) && (opt_.kv_resident <= 0 || opt_.kv_resident >= 2048)) ? 2048 : 1024;
     int key = 0;
-    for (int64_t r = 1024; r < pos_ + n; r *= 2) ++key;
+    for (int64_t r = base; r < pos_ + n; r *= 2) ++key;
     return key;
 }
 
@@ -9863,6 +9895,7 @@ size_t Engine::drop_recordings() {
         drop_map(L.rows_tails);
     }
     drop_map(passes_);
+    clear_fast_graph_caches();
     drop_map(step_passes_);
     drop(tail_);
     drop(tail_picks_);
@@ -10046,7 +10079,10 @@ void Engine::trim_step_graphs(size_t keep, bool all) {
 // n tokens from pos() through every layer.  The sequence is not longer for it: the caller says by how much.
 void Engine::run(const int32_t* tokens, int n) {
     if (n < 1 || n > rows_) throw std::logic_error("eval takes 1 to max_rows() tokens");
-    if (n > opt_.window || halves_) on_state_barrier();
+    if (n > opt_.window || halves_) {
+        st_synced_ = false;
+        on_state_barrier();
+    }
     lock_idle_.store(false, std::memory_order_relaxed);
     if (!block_pass_) mind_card_vram(/*allow_grow=*/false);
     if (n >= kStageRows) take_prompt();
@@ -10056,13 +10092,20 @@ void Engine::run(const int32_t* tokens, int n) {
     graph_room();
 
     // h_r_ and h_cpu_ may still be the source of the previous call's copies
+    const int bubble_mask = decode_bubble_v06_mask();
+    const bool already_synced = (bubble_mask & 4) && st_synced_ && !pass_ && !next_ && n < kStageRows &&
+                                all_cached() && n_swap_ == 0 && !opt_.dump && !block_pass_;
     const bool fast_embed_sync = (pf_m8_opt_mask() & 4) && hr_ev_valid_ && ev_hr_ && !pass_ && !next_ &&
                                  n >= kStageRows && all_cached() && n_swap_ == 0 && !opt_.dump && !block_pass_;
-    if (fast_embed_sync) {
+    if (already_synced) {
+        // Stream st_ was just synchronized (e.g., at the end of draft() or window()) with zero intervening work.
+    } else if (fast_embed_sync) {
         ck(cudaEventSynchronize((cudaEvent_t) ev_hr_), "eval hr");
     } else {
         ck(cudaStreamSynchronize(cs(st_)), "eval");
+        dr_buf_synced_ = true;
     }
+    st_synced_ = false;
     hr_ev_valid_ = false;
     moe_left_ = false;
     moe_left_scale_ = nullptr;
@@ -10098,6 +10141,7 @@ void Engine::run(const int32_t* tokens, int n) {
     if (replay && n == 1 && !layer_records() && !card_routes() && !bell_on(n)) replay = false;
 
     bool at_copied = false;
+    bool embed_in_pass = false;
     const size_t e_row = (size_t) n_embd_, r_row = (size_t) streams() * e_row;
     if (!pass_ && streams() > 1 && n >= kStageRows && (pf_m6_opt_mask() & 8)) {
         clear_mq_i8m();
@@ -10139,9 +10183,24 @@ void Engine::run(const int32_t* tokens, int n) {
                 h_at_[2 * t + 1] = turn(pos_ + t);
             }
             at_copied = true;
+            if ((bubble_mask & 4) && card_moe(n) && !bell_on(n)) {
+                const bool defer_chk = opt_.defer_rank >= 0 && !all_cached() && !block_pass_ && !opt_.dump && !split_ &&
+                                       (windowed_ || (n == 1 && eval_wants_logits_));
+                const bool halves_chk = !defer_chk && n > 1 && windowed_ && !card_routes() && halves_;
+                if (!halves_chk) {
+                    bool all_ok = true;
+                    for (int il = lo_; il < hi_ && all_ok; ++il) {
+                        const Layer& L = layers_[(size_t) il];
+                        all_ok = layer_fixed_for_whole(il, n) && (!L.moe || L.card == 1);
+                    }
+                    embed_in_pass = all_ok;
+                }
+            }
         }
-        embed_broadcast_at_v4(r_, h_r_, at_copied ? at_ : nullptr, at_copied ? h_at_ : nullptr,
-                              n_embd_, streams(), n, st_);
+        if (!embed_in_pass) {
+            embed_broadcast_at_v4(r_, h_r_, at_copied ? at_ : nullptr, at_copied ? h_at_ : nullptr,
+                                  n_embd_, streams(), n, st_);
+        }
     } else {
         if (pass_)   // a later card: the card before it left the rows
             std::memcpy(h_r_, pass_ + (size_t) (pos_ - pass_at_) * r_row, (size_t) n * r_row * sizeof(float));
@@ -10351,11 +10410,62 @@ void Engine::run(const int32_t* tokens, int n) {
     // A block of guesses is recorded whole or not at all: a layer's own recordings are a window's, of other kernels.
     if ((block_pass_ || whole_graphs_only()) && !whole) replay = false;
     if (whole) {
-        std::vector<int> key{block_pass_ ? -n : n, bell_ ? (bell_defer_ ? 2 : 1) : 0};
-        for (int il = lo_; il < hi_; ++il) key.push_back(head_key(il, n));
-        // Two recordings where the family asks for it: the card starts on the first few layers while this thread
-        // still hands it the rest (a launch takes this thread about 0.1 us a kernel).
         const int first = split_first;
+        const int k0 = block_pass_ ? -n : n;
+        const int k1 = (bell_ ? (bell_defer_ ? 2 : 1) : 0) | (embed_in_pass ? 4 : 0);
+        const int n_hk = hi_ - lo_;
+        int hk_stack[64];
+        uint64_t hk_hash = 14695981039346656037ull;
+        auto mix_u64 = [&](uint64_t v) {
+            hk_hash ^= v;
+            hk_hash *= 1099511628211ull;
+        };
+        mix_u64((uint64_t) (uint32_t) k0);
+        mix_u64((uint64_t) (uint32_t) k1);
+        mix_u64((uint64_t) (uint32_t) first);
+        const bool use_fast_pass = (bubble_mask & 4) && n_hk >= 0 && n_hk <= 64;
+        if (use_fast_pass) {
+            for (int i = 0; i < n_hk; ++i) {
+                const int h = head_key(lo_ + i, n);
+                hk_stack[i] = h;
+                mix_u64((uint64_t) (uint32_t) h);
+            }
+        }
+        const auto runs_done = [&] {   // a run of a layer each (a looped core's layers run several times a token)
+            for (int at = lo_; at < hi_; at = next_layer(at)) stats_.gpu_experts += layers_[(size_t) at].moe ? n * n_used_ : 0;
+        };
+#if !defined(STRATA_GPU_METAL)
+        if (use_fast_pass) {
+            const size_t slot = (size_t) (hk_hash & (uint64_t) (kFastPassSlots - 1));
+            const FastPassEntry& fe = fast_pass_[slot];
+            if (fe.valid && fe.hk_hash == hk_hash && fe.k0 == k0 && fe.k1 == k1 && fe.first == first &&
+                fe.n_hk == n_hk && fe.pass != nullptr && (first == 0 || fe.rest != nullptr) &&
+                std::memcmp(fe.hk, hk_stack, (size_t) n_hk * sizeof(int)) == 0) {
+                on_graph_launch();
+                ck(cudaGraphLaunch((cudaGraphExec_t) fe.pass, cs(st_)), "layer graph");
+                if (defer_begin) {
+                    on_after_first_part(tokens, n);
+                    defer_begin = false;
+                }
+                if (first > 0) {
+                    on_graph_launch();
+                    ck(cudaGraphLaunch((cudaGraphExec_t) fe.rest, cs(st_)), "layer graph");
+                }
+                on_after_whole_pass();
+                runs_done();
+                return;
+            }
+        }
+#endif
+        std::vector<int> key;
+        key.reserve((size_t) (n_hk + 3));
+        key.push_back(k0);
+        key.push_back(k1);
+        if (use_fast_pass) {
+            for (int i = 0; i < n_hk; ++i) key.push_back(hk_stack[i]);
+        } else {
+            for (int il = lo_; il < hi_; ++il) key.push_back(head_key(il, n));
+        }
         int il = lo_;
         prev_il = -1;
         prev_pass = 0;
@@ -10372,6 +10482,9 @@ void Engine::run(const int32_t* tokens, int n) {
                 } whole_rec{whole_rec_, whole_pdl_scope()};
                 whole_rec_ = true;
                 whole_pdl_scope() = whole_pdl();
+                if (embed_in_pass && from == lo_) {
+                    embed_broadcast_at_v4(r_, h_r_, at_, h_at_, n_embd_, streams(), n, st_);
+                }
                 for (int done = 0; il < hi_ && done < count; il = next_layer(il), ++done) {
                     Layer& L = layers_[(size_t) il];
                     layer_head(L, il, n);
@@ -10384,9 +10497,6 @@ void Engine::run(const int32_t* tokens, int n) {
                     layer_tail(L, il, n);
                 }
             };
-        };
-        const auto runs_done = [&] {   // a run of a layer each (a looped core's layers run several times a token)
-            for (int at = lo_; at < hi_; at = next_layer(at)) stats_.gpu_experts += layers_[(size_t) at].moe ? n * n_used_ : 0;
         };
 #if defined(STRATA_GPU_METAL)
         // Metal encodes a replay into the stream's command buffer, and the card starts on it when it is committed: in
@@ -10431,11 +10541,25 @@ void Engine::run(const int32_t* tokens, int n) {
             };
             forget(pass);
             if (rest) forget(*rest);
+            clear_fast_graph_caches();
             pass = record(layers(rest ? first : INT_MAX));
             if (rest) {
                 rest_work = layers(INT_MAX);
                 *rest = record(rest_work, false);
             }
+        }
+        if (use_fast_pass && pass && (!rest || *rest)) {
+            const size_t slot = (size_t) (hk_hash & (uint64_t) (kFastPassSlots - 1));
+            FastPassEntry& fe = fast_pass_[slot];
+            fe.valid = true;
+            fe.k0 = k0;
+            fe.k1 = k1;
+            fe.first = first;
+            fe.n_hk = n_hk;
+            fe.hk_hash = hk_hash;
+            std::memcpy(fe.hk, hk_stack, (size_t) n_hk * sizeof(int));
+            fe.pass = pass;
+            fe.rest = rest ? *rest : nullptr;
         }
         if (pass) {
             on_graph_launch();
@@ -10539,6 +10663,8 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     if (guesses && !steps_guesses()) throw std::logic_error("step: guesses need --batch-mtp, a draft block and one card");
     if (!step_seqs_.empty()) throw std::logic_error("step: the rows of the step before are not kept yet (keep_step())");
     OnCard here(device_, split_);
+    st_synced_ = false;
+    dr_buf_synced_ = false;
     end_read();
     mind_card_vram(/*allow_grow=*/false);
     // Validate sequence IDs, context bounds, and aggregate multi-seq KV headroom before mutating any state.
@@ -12049,38 +12175,56 @@ void Engine::window(const int32_t* tokens, int t) {
             sampled_penalized_ = (tail_mode == 4);
             sampled_n_ = t;
         }
-        const std::vector<int> tkey{INT_MIN + 3, t, tail_mode, raw_h ? 1 : 0, (prompt_lent_ || work_lent_) ? 1 : 0};
-        void*& tg = passes_[tkey];
-        if (!tg) {
-            tg = record([&] {
-                if (raw_h) {
-                    const size_t dh = (size_t) draft_h_floats();
-                    copy2(r_, hn_ + dh, t * (int) dh, nullptr, nullptr, 0, st_);
-                }
-                output_rows(0, t, h);
-                if (tail_mode == 2) {
-                    kernels::lmhead_prune_sm75_picks(&lmhead_prune_, h, d_picks_, t, st_);
-                    ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) t * sizeof(Likeliest), cudaMemcpyDeviceToHost,
-                                       cs(st_)),
-                       "logits");
-                } else {
-                    lin(output_, h, wlogits_, t);
-                    finish_logits(wlogits_, t);
-                    if (tail_mode == 3) {
-                        likeliest_rows(wlogits_, n_vocab_, t, d_picks_, st_);
+        const int raw_h_i = raw_h ? 1 : 0;
+        const int lent_i = (prompt_lent_ || work_lent_) ? 1 : 0;
+        const bool use_fast_tail = (decode_bubble_v06_mask() & 4) != 0;
+        const size_t tslot = (size_t) ((t * 7 + tail_mode * 3 + raw_h_i * 5 + lent_i * 11) & (kFastTailSlots - 1));
+        void* tg_ptr = nullptr;
+        if (use_fast_tail) {
+            const FastTailEntry& fe = fast_tail_[tslot];
+            if (fe.valid && fe.t == t && fe.mode == tail_mode && fe.raw_h == raw_h_i && fe.lent == lent_i &&
+                fe.graph != nullptr) {
+                tg_ptr = fe.graph;
+            }
+        }
+        if (!tg_ptr) {
+            const std::vector<int> tkey{INT_MIN + 3, t, tail_mode, raw_h_i, lent_i};
+            void*& tg = passes_[tkey];
+            if (!tg) {
+                tg = record([&] {
+                    if (raw_h) {
+                        const size_t dh = (size_t) draft_h_floats();
+                        copy2(r_, hn_ + dh, t * (int) dh, nullptr, nullptr, 0, st_);
+                    }
+                    output_rows(0, t, h);
+                    if (tail_mode == 2) {
+                        kernels::lmhead_prune_sm75_picks(&lmhead_prune_, h, d_picks_, t, st_);
                         ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) t * sizeof(Likeliest), cudaMemcpyDeviceToHost,
                                            cs(st_)),
                            "logits");
                     } else {
-                        kernels::gpu_sample_sm75_launch_graphed(&gpu_sample_, wlogits_, n_vocab_, t, st_,
-                                                                /*with_penalty=*/tail_mode == 4);
+                        lin(output_, h, wlogits_, t);
+                        finish_logits(wlogits_, t);
+                        if (tail_mode == 3) {
+                            likeliest_rows(wlogits_, n_vocab_, t, d_picks_, st_);
+                            ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) t * sizeof(Likeliest), cudaMemcpyDeviceToHost,
+                                               cs(st_)),
+                               "logits");
+                        } else {
+                            kernels::gpu_sample_sm75_launch_graphed(&gpu_sample_, wlogits_, n_vocab_, t, st_,
+                                                                    /*with_penalty=*/tail_mode == 4);
+                        }
                     }
-                }
-            });
+                });
+            }
+            tg_ptr = tg;
+            if (use_fast_tail && tg_ptr) {
+                fast_tail_[tslot] = {true, t, tail_mode, raw_h_i, lent_i, tg_ptr};
+            }
         }
-        if (tg) {
+        if (tg_ptr) {
             on_graph_launch();
-            ck(cudaGraphLaunch((cudaGraphExec_t) tg, cs(st_)), "tail graph");
+            ck(cudaGraphLaunch((cudaGraphExec_t) tg_ptr, cs(st_)), "tail graph");
         }
     } else {
         if (raw_h) {
@@ -12128,6 +12272,8 @@ void Engine::window(const int32_t* tokens, int t) {
         }
         if (any_fallback) ck(cudaStreamSynchronize(cs(st_)), "window fallback");
     }
+    st_synced_ = true;
+    dr_buf_synced_ = true;
     if (timed && !recorded_ && !freeze_experts_) took_way(t, ms_since(t0));
     recorded_ = recorded_ || recorded;
     win_ = t;
@@ -12159,6 +12305,7 @@ void Engine::took_way(int t, double ms) {
 void Engine::keep(int n) {
     if (n < 1 || n > win_) throw std::logic_error("keep takes 1 to the window's tokens");
     OnCard here(device_, split_);
+    st_synced_ = false;
     // The next card reads the window's rows again for the tokens it puts through its layers again: a right token's
     // row is the same, whatever came after it.
     if (on_keep_fast(n, win_)) {
@@ -12189,8 +12336,12 @@ void Engine::keep(int n) {
     }
     if (draft_) {
         const int dr_first = ahead_pos_ == pos_ && win_tok_[0] == ahead_tok_ ? 1 : 0;
-        if (!draft_rows_graphed(dr_first, n)) draft_rows(win_tok_, dr_first, n);
+        if (!draft_rows_graphed(dr_first, n)) {
+            flush_keep_bank_pending();
+            draft_rows(win_tok_, dr_first, n);
+        }
     }
+    flush_keep_bank_pending();
     on_keep(pos_, n);
     on_after_keep(pos_ + n);
     if (next_) next_->keep(n);
@@ -12268,49 +12419,88 @@ bool Engine::draft_rows_graphed(int first, int n) {
     for (int t = first; t < n; ++t)
         if (win_tok_[t] < 0 || win_tok_[t] >= n_vocab_ || image_at(pos_ + t)) return false;
     if (!draft_rows_graph_ok(first, n)) return false;
-    if (!ev_dr_) {
-        cudaEvent_t ev = nullptr;
-        ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
-        ev_dr_ = ev;
+    const int bubble_mask = decode_bubble_v06_mask();
+    const bool fast_dr_sync = (bubble_mask & 4) != 0;
+    if (fast_dr_sync) {
+        if (!dr_buf_synced_) {
+            ck(cudaStreamSynchronize(cs(st_)), "draft rows");
+            dr_buf_synced_ = true;
+        }
     } else {
-        ck(cudaEventSynchronize((cudaEvent_t) ev_dr_), "draft rows");
+        if (!ev_dr_) {
+            cudaEvent_t ev = nullptr;
+            ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
+            ev_dr_ = ev;
+        } else {
+            ck(cudaEventSynchronize((cudaEvent_t) ev_dr_), "draft rows");
+        }
     }
     const size_t e = (size_t) n_embd_;
     for (int t = 0; t < m; ++t) input(win_tok_[first + t], pos_ + first + t, h_dr_r_ + (size_t) t * e);
     h_dr_at_[0] = pos_ + first;
     h_dr_at_[1] = turn(pos_ + first);
-    const std::vector<int> key{INT_MIN + 2, first, n, head_key(n_layer_, m), (prompt_lent_ || work_lent_) ? 1 : 0};
-    void*& g = passes_[key];
-    if (!g) {
-        struct PtrSwap {
-            long long*& dev_at;
-            long long* old_dev_at;
-            float*& hr;
-            float* old_hr;
-            long long*& hat;
-            long long* old_hat;
-            ~PtrSwap() {
-                dev_at = old_dev_at;
-                hr = old_hr;
-                hat = old_hat;
+    void* bank_dst = nullptr;
+    const void* bank_src = nullptr;
+    const int has_bank = ((bubble_mask & 8) && keep_bank_copy(&bank_dst, &bank_src)) ? 1 : 0;
+    const int dr_hk = (bubble_mask & 1) ? 0 : head_key(n_layer_, m);
+    const int lent_i = (prompt_lent_ || work_lent_) ? 1 : 0;
+    const size_t dr_slot = (size_t) ((first * 17 + n * 5 + dr_hk * 13 + lent_i * 3 + has_bank * 7) & (kFastDrSlots - 1));
+    void* g_ptr = nullptr;
+    if (fast_dr_sync) {
+        const FastDrEntry& fe = fast_dr_[dr_slot];
+        if (fe.valid && fe.first == first && fe.n == n && fe.hk == dr_hk && fe.lent == lent_i &&
+            fe.bank_copy == has_bank && fe.graph != nullptr) {
+            g_ptr = fe.graph;
+        }
+    }
+    if (!g_ptr) {
+        std::vector<int> key{INT_MIN + 2, first, n, dr_hk, lent_i};
+        if (has_bank) key.push_back(1);
+        void*& g = passes_[key];
+        if (!g) {
+            struct PtrSwap {
+                long long*& dev_at;
+                long long* old_dev_at;
+                float*& hr;
+                float* old_hr;
+                long long*& hat;
+                long long* old_hat;
+                ~PtrSwap() {
+                    dev_at = old_dev_at;
+                    hr = old_hr;
+                    hat = old_hat;
+                }
+            } ptr_swap{at_, at_, h_r_, h_r_, h_at_, h_at_};
+            at_ = d_dr_at_;
+            h_r_ = h_dr_r_;
+            h_at_ = h_dr_at_;
+            g = record([&] {
+                if (has_bank) {
+                    ck(cudaMemcpyAsync(bank_dst, bank_src, sizeof(int), cudaMemcpyHostToDevice, cs(st_)), "keep bank");
+                }
+                ck(cudaMemcpyAsync(at_, h_at_, 2 * sizeof(long long), cudaMemcpyHostToDevice, cs(st_)), "draft rows at");
+                draft_rows(win_tok_, first, n);
+            });
+            if (!g) {   // run unrecorded (record()'s run_direct()): done, nothing to launch
+                if (!fast_dr_sync && ev_dr_) ck(cudaEventRecord((cudaEvent_t) ev_dr_, cs(st_)), "draft rows");
+                if (has_bank) clear_keep_bank_pending();
+                dr_buf_synced_ = false;
+                st_synced_ = false;
+                ahead_pos_ = -1;
+                return true;
             }
-        } ptr_swap{at_, at_, h_r_, h_r_, h_at_, h_at_};
-        at_ = d_dr_at_;
-        h_r_ = h_dr_r_;
-        h_at_ = h_dr_at_;
-        g = record([&] {
-            ck(cudaMemcpyAsync(at_, h_at_, 2 * sizeof(long long), cudaMemcpyHostToDevice, cs(st_)), "draft rows at");
-            draft_rows(win_tok_, first, n);
-        });
-        if (!g) {   // run unrecorded (record()'s run_direct()): done, nothing to launch
-            ck(cudaEventRecord((cudaEvent_t) ev_dr_, cs(st_)), "draft rows");
-            ahead_pos_ = -1;
-            return true;
+        }
+        g_ptr = g;
+        if (fast_dr_sync && g_ptr) {
+            fast_dr_[dr_slot] = {true, first, n, dr_hk, lent_i, has_bank, g_ptr};
         }
     }
     on_graph_launch();
-    ck(cudaGraphLaunch((cudaGraphExec_t) g, cs(st_)), "draft rows graph");
-    ck(cudaEventRecord((cudaEvent_t) ev_dr_, cs(st_)), "draft rows");
+    ck(cudaGraphLaunch((cudaGraphExec_t) g_ptr, cs(st_)), "draft rows graph");
+    if (!fast_dr_sync && ev_dr_) ck(cudaEventRecord((cudaEvent_t) ev_dr_, cs(st_)), "draft rows");
+    if (has_bank) clear_keep_bank_pending();
+    dr_buf_synced_ = false;
+    st_synced_ = false;
     ahead_pos_ = -1;
     return true;
 #endif
@@ -12392,12 +12582,13 @@ int32_t Engine::draft(int32_t token, int i, float* prob) {
         return i < block_n_ ? h_block_[i].token : 0;
     }
     cover(pos_ + i + 1);
+    st_synced_ = false;
     if (!decode_graph_sm75()) ck(cudaStreamSynchronize(cs(st_)), "draft");
     const bool spec_active = gpu_sample_.ready && gpu_sample_.d_draft_spec && gpu_sample_.h_draft_spec &&
                              kernels::spec_reject_enabled() && gpu_sample_.h_draft_spec->temperature > 0.0f;
 #if !defined(STRATA_GPU_METAL)
     bool use_mtp_graph = false;
-    std::vector<int> mtp_key;
+    int mtp_step0 = 0, mtp_hk = 0, mtp_spec = 0;
     if (!opt_.dump && decode_graph_sm75() && mtp_graph_enabled() && h_mtp_r_ && h_mtp_at_ && d_mtp_at_ &&
         all_cached() && layers_.size() > (size_t) n_layer_ && layers_[(size_t) n_layer_].card == 1) {
         struct PosGuard {
@@ -12408,45 +12599,63 @@ int32_t Engine::draft(int32_t token, int i, float* prob) {
         pos_ = pg.saved + i;
         if (layer_fixed_for_whole(n_layer_, 1)) {
             use_mtp_graph = true;
-            mtp_key = {INT_MIN + 1, i == 0 ? 0 : 1, head_key(n_layer_, 1), spec_active ? 1 : 0};
+            mtp_step0 = i == 0 ? 0 : 1;
+            mtp_hk = head_key(n_layer_, 1);
+            mtp_spec = spec_active ? 1 : 0;
         }
     }
     if (use_mtp_graph) {
         input(token, pos_ + i, h_mtp_r_);
         h_mtp_at_[0] = pos_ + i;
         h_mtp_at_[1] = turn(pos_ + i);
-        void*& g = passes_[mtp_key];
-        if (!g) {
-            struct PtrSwap {
-                long long*& dev_at;
-                long long* old_dev_at;
-                float*& hr;
-                float* old_hr;
-                long long*& hat;
-                long long* old_hat;
-                ~PtrSwap() {
-                    dev_at = old_dev_at;
-                    hr = old_hr;
-                    hat = old_hat;
-                }
-            } ptr_swap{at_, at_, h_r_, h_r_, h_at_, h_at_};
-            at_ = d_mtp_at_;
-            h_r_ = h_mtp_r_;
-            h_at_ = h_mtp_at_;
-            g = record([&] {
-                ck(cudaMemcpyAsync(at_, h_at_, 2 * sizeof(long long), cudaMemcpyHostToDevice, cs(st_)), "mtp at");
-                if (spec_active) {
-                    ck(cudaMemcpyAsync(gpu_sample_.d_draft_spec, gpu_sample_.h_draft_spec,
-                                       sizeof(kernels::DraftSpecParams), cudaMemcpyHostToDevice, cs(st_)),
-                       "mtp spec");
-                }
-                if (!draft_step_picks(token, i, h_guess_))
-                    likeliest(logits_, draft_head_rows(), h_guess_, st_);
-            });
+        const bool use_fast_mtp = (decode_bubble_v06_mask() & 4) != 0;
+        const size_t mslot = (size_t) ((mtp_step0 * 5 + mtp_hk * 3 + mtp_spec * 7) & (kFastMtpSlots - 1));
+        void* mg_ptr = nullptr;
+        if (use_fast_mtp) {
+            const FastMtpEntry& fe = fast_mtp_[mslot];
+            if (fe.valid && fe.step0 == mtp_step0 && fe.hk == mtp_hk && fe.spec == mtp_spec && fe.graph != nullptr) {
+                mg_ptr = fe.graph;
+            }
         }
-        if (g) {
+        if (!mg_ptr) {
+            const std::vector<int> mtp_key{INT_MIN + 1, mtp_step0, mtp_hk, mtp_spec};
+            void*& g = passes_[mtp_key];
+            if (!g) {
+                struct PtrSwap {
+                    long long*& dev_at;
+                    long long* old_dev_at;
+                    float*& hr;
+                    float* old_hr;
+                    long long*& hat;
+                    long long* old_hat;
+                    ~PtrSwap() {
+                        dev_at = old_dev_at;
+                        hr = old_hr;
+                        hat = old_hat;
+                    }
+                } ptr_swap{at_, at_, h_r_, h_r_, h_at_, h_at_};
+                at_ = d_mtp_at_;
+                h_r_ = h_mtp_r_;
+                h_at_ = h_mtp_at_;
+                g = record([&] {
+                    ck(cudaMemcpyAsync(at_, h_at_, 2 * sizeof(long long), cudaMemcpyHostToDevice, cs(st_)), "mtp at");
+                    if (spec_active) {
+                        ck(cudaMemcpyAsync(gpu_sample_.d_draft_spec, gpu_sample_.h_draft_spec,
+                                           sizeof(kernels::DraftSpecParams), cudaMemcpyHostToDevice, cs(st_)),
+                           "mtp spec");
+                    }
+                    if (!draft_step_picks(token, i, h_guess_))
+                        likeliest(logits_, draft_head_rows(), h_guess_, st_);
+                });
+            }
+            mg_ptr = g;
+            if (use_fast_mtp && mg_ptr) {
+                fast_mtp_[mslot] = {true, mtp_step0, mtp_hk, mtp_spec, mg_ptr};
+            }
+        }
+        if (mg_ptr) {
             on_graph_launch();
-            ck(cudaGraphLaunch((cudaGraphExec_t) g, cs(st_)), "mtp graph");
+            ck(cudaGraphLaunch((cudaGraphExec_t) mg_ptr, cs(st_)), "mtp graph");
         }
     } else
 #endif
@@ -12460,6 +12669,8 @@ int32_t Engine::draft(int32_t token, int i, float* prob) {
             likeliest(logits_, draft_head_rows(), h_guess_, st_);
     }
     ck(cudaStreamSynchronize(cs(st_)), "draft");
+    st_synced_ = true;
+    dr_buf_synced_ = true;
     h_guess_->token = draft_real_id(h_guess_->token);   // compact index -> real token id
     if (i == 0) {
         ahead_pos_ = pos_;

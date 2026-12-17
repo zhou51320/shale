@@ -546,6 +546,11 @@ __device__ __forceinline__ uint32_t dhq4_f32_to_ordered_u32(float f) {
     return u ^ ((u & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u);
 }
 
+// Canonicalizes -0.0f -> +0.0f so radix ordering matches IEEE `==` tie-breaking in `dhq4_cand_better`.
+__device__ __forceinline__ uint32_t dhq4_f32_to_ordered_u32_canon(float f) {
+    return dhq4_f32_to_ordered_u32(f == 0.0f ? 0.0f : f);
+}
+
 __device__ __forceinline__ float dhq4_ordered_u32_to_f32(uint32_t u) {
     const uint32_t f = u ^ ((u & 0x80000000u) ? 0x80000000u : 0xFFFFFFFFu);
     return __uint_as_float(f);
@@ -926,12 +931,17 @@ __device__ __forceinline__ bool dhq4_cand_better(float va, int32_t ia, float vb,
 }
 
 // Stage 3 (1 block, < 4 us when T > 0; immediate early-return when T <= 0):
-// Sorts surviving exact draft candidates in SMEM, applies top_k -> top_p -> min_p -> cap(64) -> temperature -> softmax,
+// Selects top-64 exact draft candidates in SMEM, applies top_k -> top_p -> min_p -> cap(64) -> temperature -> softmax,
 // samples draft token d ~ q_sparse, stores real-vocab q_sparse in `d_slots[d_spec->slot]`, and updates `*out_guess`.
+// When `fast_early != 0` (`STRATA_DHQ4_FINALIZE_FAST=1`, default):
+//   - Confident 1-hot steps (`top1_raw >= 0.90f`) early-exit in O(1) (~2.7 us, 0-ULP bitwise identical).
+//   - Non-1-hot steps (`top_k <= 64 || top_p >= 1.0f`) replace the 2048-element Bitonic Sort + serial FP64 exp loop
+//     with exact 4-pass Turing MATCH.ANY radix Top-64 selection + 2-barrier warp-shuffle 64-element Bitonic Sort +
+//     parallel FP64 exp reduction. Setting `STRATA_DHQ4_FINALIZE_FAST=0` strictly reverts to the original full sort.
 __global__ void __launch_bounds__(256) dhq4_split22_spec_finalize_kernel(
     const Dhq4Split22Ctrl* __restrict__ ctrl, const kernels::DraftSpecParams* __restrict__ d_spec,
     const int32_t* __restrict__ vocab_dev, kernels::DraftDistSlot* __restrict__ d_slots,
-    Likeliest* __restrict__ out_guess) {
+    Likeliest* __restrict__ out_guess, int fast_early) {
     if (!d_spec || d_spec->temperature <= 0.0f || !d_slots) return;
     const int slot = d_spec->slot;
     if (slot < 0 || slot >= kernels::kSpecMaxSlots) return;
@@ -939,9 +949,6 @@ __global__ void __launch_bounds__(256) dhq4_split22_spec_finalize_kernel(
     const int tid = int(threadIdx.x);
     uint32_t raw_cnt = ctrl->cand_cnt;
     int cnt = (raw_cnt > (uint32_t) kDhq4SpecBuf) ? kDhq4SpecBuf : int(raw_cnt);
-
-    __shared__ float s_val[kDhq4SpecBuf];
-    __shared__ int32_t s_id[kDhq4SpecBuf];
 
     if (cnt <= 0) {
         if (tid == 0) {
@@ -958,6 +965,432 @@ __global__ void __launch_bounds__(256) dhq4_split22_spec_finalize_kernel(
         }
         return;
     }
+
+    const float top1_raw = (ctrl->exact_sum > 0.0f) ? (1.0f / ctrl->exact_sum) : 1.0f;
+    if (fast_early && top1_raw >= 0.90f) {
+        if (tid == 0) {
+            const int32_t cid = ctrl->exact_idx;
+            const int32_t rid = vocab_dev ? vocab_dev[cid] : cid;
+            kernels::DraftDistSlot& ds = d_slots[slot];
+            ds.draft_id = rid;
+            ds.draft_prob = 1.0f;
+            ds.count = 1;
+            ds.id[0] = rid;
+            ds.prob[0] = 1.0f;
+            out_guess->token = cid;
+            out_guess->prob = top1_raw;
+        }
+        return;
+    }
+
+    __shared__ float s_val[kDhq4SpecBuf];
+    __shared__ int32_t s_id[kDhq4SpecBuf];
+
+#if !defined(__HIPCC__)
+    const int top_k_cfg = d_spec->top_k;
+    const float top_p_cfg = d_spec->top_p;
+    if (fast_early && (top_k_cfg <= kernels::kSpecMaxCand || top_p_cfg >= 1.0f)) {
+        __shared__ uint32_t s_hist[256];
+        __shared__ uint32_t s_wsum[8];
+        __shared__ float s_top_val[kernels::kSpecMaxCand];
+        __shared__ int32_t s_top_id[kernels::kSpecMaxCand];
+        __shared__ double s_exp[kernels::kSpecMaxCand];
+        __shared__ float s_p_f32[kernels::kSpecMaxCand];
+        __shared__ double s_wsum_d[8];
+        __shared__ uint32_t s_pivot_bin;
+        __shared__ int s_pivot_above;
+        __shared__ int s_pivot_cnt;
+        __shared__ uint32_t s_top_cnt;
+        __shared__ float s_max_l;
+        __shared__ int s_cnt_after;
+        __shared__ int s_final_keep;
+        __shared__ int s_need_tail;
+        __shared__ double s_top64_sum;
+        __shared__ double s_tail_sum;
+
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+        int top_n = (cnt < kernels::kSpecMaxCand) ? cnt : kernels::kSpecMaxCand;
+
+        if (cnt <= kernels::kSpecMaxCand) {
+            if (tid < cnt) {
+                s_top_val[tid] = ctrl->cand_val[tid];
+                s_top_id[tid] = ctrl->cand_id[tid];
+            }
+            __syncthreads();
+        } else {
+            // Load candidates once into SMEM (each thread owns its stride i = tid + 256*k)
+            for (int i = tid; i < cnt; i += 256) {
+                s_val[i] = ctrl->cand_val[i];
+                s_id[i] = ctrl->cand_id[i];
+            }
+            const int lim_loop = (cnt + 255) & ~255;
+
+            // Exact 4-pass descending radix select on ordered float bits for rank-64 threshold
+            uint32_t prefix = 0u;
+            uint32_t mask = 0u;
+            int rem = kernels::kSpecMaxCand;
+            bool exact_no_ties = false;
+
+            for (int shift = 24; shift >= 0; shift -= 8) {
+                s_hist[tid] = 0u;
+                __syncthreads();
+                for (int i = tid; i < lim_loop; i += 256) {
+                    bool active = false;
+                    uint32_t bin = 0u;
+                    if (i < cnt) {
+                        const uint32_t o = dhq4_f32_to_ordered_u32_canon(s_val[i]);
+                        if ((o & mask) == prefix) {
+                            active = true;
+                            bin = (o >> shift) & 255u;
+                        }
+                    }
+                    const uint32_t amask = __ballot_sync(0xffffffffu, active);
+                    if (active) {
+                        const uint32_t mm = __match_any_sync(amask, bin);
+                        if (lane == (__ffs(mm) - 1)) atomicAdd(&s_hist[bin], (uint32_t) __popc(mm));
+                    }
+                }
+                __syncthreads();
+
+                const uint32_t h = s_hist[255 - tid];
+                uint32_t wsum = h;
+#pragma unroll
+                for (int off = 1; off < 32; off <<= 1) {
+                    const uint32_t prev = __shfl_up_sync(0xffffffffu, wsum, off, 32);
+                    if (lane >= off) wsum += prev;
+                }
+                if (lane == 31) s_wsum[warp] = wsum;
+                __syncthreads();
+                if (tid == 0) {
+                    uint32_t acc = 0u;
+                    for (int w = 0; w < 8; ++w) {
+                        const uint32_t c = s_wsum[w];
+                        s_wsum[w] = acc;
+                        acc += c;
+                    }
+                }
+                __syncthreads();
+                const uint32_t inc = s_wsum[warp] + wsum;
+                const uint32_t exc = inc - h;
+                if (exc < (uint32_t) rem && inc >= (uint32_t) rem) {
+                    s_pivot_bin = (uint32_t) (255 - tid);
+                    s_pivot_above = (int) exc;
+                    s_pivot_cnt = (int) h;
+                }
+                __syncthreads();
+
+                prefix |= (s_pivot_bin << shift);
+                mask |= (255u << shift);
+                rem -= s_pivot_above;
+                if (rem == s_pivot_cnt) {
+                    exact_no_ties = true;
+                    break;
+                }
+            }
+
+            const uint32_t thr_ord = prefix;
+            uint32_t id_prefix = 0u;
+            bool id_exact = false;
+            if (!exact_no_ties) {
+                // Rare boundary float tie: exact 4-pass radix select on (~id) so smaller token IDs win
+                uint32_t id_mask = 0u;
+                int id_rem = rem;
+                for (int shift = 24; shift >= 0; shift -= 8) {
+                    s_hist[tid] = 0u;
+                    __syncthreads();
+                    for (int i = tid; i < lim_loop; i += 256) {
+                        bool active = false;
+                        uint32_t bin = 0u;
+                        if (i < cnt && dhq4_f32_to_ordered_u32_canon(s_val[i]) == thr_ord) {
+                            const uint32_t id_key = 0xFFFFFFFFu ^ (uint32_t) s_id[i];
+                            if ((id_key & id_mask) == id_prefix) {
+                                active = true;
+                                bin = (id_key >> shift) & 255u;
+                            }
+                        }
+                        const uint32_t amask = __ballot_sync(0xffffffffu, active);
+                        if (active) {
+                            const uint32_t mm = __match_any_sync(amask, bin);
+                            if (lane == (__ffs(mm) - 1)) atomicAdd(&s_hist[bin], (uint32_t) __popc(mm));
+                        }
+                    }
+                    __syncthreads();
+
+                    const uint32_t h = s_hist[255 - tid];
+                    uint32_t wsum = h;
+#pragma unroll
+                    for (int off = 1; off < 32; off <<= 1) {
+                        const uint32_t prev = __shfl_up_sync(0xffffffffu, wsum, off, 32);
+                        if (lane >= off) wsum += prev;
+                    }
+                    if (lane == 31) s_wsum[warp] = wsum;
+                    __syncthreads();
+                    if (tid == 0) {
+                        uint32_t acc = 0u;
+                        for (int w = 0; w < 8; ++w) {
+                            const uint32_t c = s_wsum[w];
+                            s_wsum[w] = acc;
+                            acc += c;
+                        }
+                    }
+                    __syncthreads();
+                    const uint32_t inc = s_wsum[warp] + wsum;
+                    const uint32_t exc = inc - h;
+                    if (exc < (uint32_t) id_rem && inc >= (uint32_t) id_rem) {
+                        s_pivot_bin = (uint32_t) (255 - tid);
+                        s_pivot_above = (int) exc;
+                        s_pivot_cnt = (int) h;
+                    }
+                    __syncthreads();
+
+                    id_prefix |= (s_pivot_bin << shift);
+                    id_mask |= (255u << shift);
+                    id_rem -= s_pivot_above;
+                    if (id_rem == s_pivot_cnt) {
+                        id_exact = true;
+                        break;
+                    }
+                }
+            }
+
+            // Collect exact Top-64 into s_top_{val,id}, marking consumed entries via s_id[i] = -1
+            if (tid == 0) s_top_cnt = 0u;
+            __syncthreads();
+            for (int i = tid; i < cnt; i += 256) {
+                const uint32_t o = dhq4_f32_to_ordered_u32_canon(s_val[i]);
+                bool take = false;
+                if (exact_no_ties) {
+                    take = (o >= thr_ord);
+                } else if (o > thr_ord) {
+                    take = true;
+                } else if (o == thr_ord) {
+                    const uint32_t id_key = 0xFFFFFFFFu ^ (uint32_t) s_id[i];
+                    take = id_exact ? (id_key >= id_prefix) : (id_key > id_prefix);
+                }
+                if (take) {
+                    const uint32_t pos = atomicAdd(&s_top_cnt, 1u);
+                    if (pos < (uint32_t) kernels::kSpecMaxCand) {
+                        s_top_val[pos] = s_val[i];
+                        s_top_id[pos] = s_id[i];
+                        s_id[i] = -1;
+                    }
+                }
+            }
+            __syncthreads();
+            if (!exact_no_ties && !id_exact && s_top_cnt < (uint32_t) kernels::kSpecMaxCand) {
+                for (int i = tid; i < cnt; i += 256) {
+                    if (s_id[i] >= 0 && dhq4_f32_to_ordered_u32_canon(s_val[i]) == thr_ord) {
+                        const uint32_t id_key = 0xFFFFFFFFu ^ (uint32_t) s_id[i];
+                        if (id_key == id_prefix) {
+                            const uint32_t pos = atomicAdd(&s_top_cnt, 1u);
+                            if (pos < (uint32_t) kernels::kSpecMaxCand) {
+                                s_top_val[pos] = s_val[i];
+                                s_top_id[pos] = s_id[i];
+                                s_id[i] = -1;
+                            }
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+
+        // Exact 64-element warp-shuffle Bitonic Sort on warps 0..1 (only 2 __syncthreads() total!)
+        float bv = -3.402823466e+38f;
+        int32_t bi = INT32_MAX;
+        if (tid < kernels::kSpecMaxCand) {
+            if (tid < top_n) {
+                bv = s_top_val[tid];
+                bi = s_top_id[tid];
+            }
+            for (int k = 2; k <= 32; k <<= 1) {
+                const bool dir = ((tid & k) == 0);
+                for (int j = k >> 1; j > 0; j >>= 1) {
+                    const float pv = __shfl_xor_sync(0xffffffffu, bv, j, 32);
+                    const int32_t pid = __shfl_xor_sync(0xffffffffu, bi, j, 32);
+                    const bool want_better = (dir == ((tid & j) == 0));
+                    const bool p_better = dhq4_cand_better(pv, pid, bv, bi);
+                    const bool t_better = dhq4_cand_better(bv, bi, pv, pid);
+                    if ((want_better && p_better) || (!want_better && t_better)) {
+                        bv = pv;
+                        bi = pid;
+                    }
+                }
+            }
+            s_top_val[tid] = bv;
+            s_top_id[tid] = bi;
+        }
+        __syncthreads();
+
+        if (tid < kernels::kSpecMaxCand) {
+            // k = 64, j = 32 across warp 0 and warp 1
+            const float pv32 = s_top_val[tid ^ 32];
+            const int32_t pid32 = s_top_id[tid ^ 32];
+            const bool wb32 = ((tid & 32) == 0);
+            if ((wb32 && dhq4_cand_better(pv32, pid32, bv, bi)) ||
+                (!wb32 && dhq4_cand_better(bv, bi, pv32, pid32))) {
+                bv = pv32;
+                bi = pid32;
+            }
+            // k = 64, j = 16, 8, 4, 2, 1 purely inside each warp
+            for (int j = 16; j > 0; j >>= 1) {
+                const float pv = __shfl_xor_sync(0xffffffffu, bv, j, 32);
+                const int32_t pid = __shfl_xor_sync(0xffffffffu, bi, j, 32);
+                const bool want_better = ((tid & j) == 0);
+                const bool p_better = dhq4_cand_better(pv, pid, bv, bi);
+                const bool t_better = dhq4_cand_better(bv, bi, pv, pid);
+                if ((want_better && p_better) || (!want_better && t_better)) {
+                    bv = pv;
+                    bi = pid;
+                }
+            }
+            s_top_val[tid] = bv;
+            s_top_id[tid] = bi;
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            int c_eff = cnt;
+            if (ctrl->exact_max > s_top_val[0] ||
+                (ctrl->exact_max == s_top_val[0] && ctrl->exact_idx != s_top_id[0])) {
+                const int lim = (c_eff < kernels::kSpecMaxCand) ? c_eff : (kernels::kSpecMaxCand - 1);
+                for (int i = lim; i > 0; --i) {
+                    s_top_val[i] = s_top_val[i - 1];
+                    s_top_id[i] = s_top_id[i - 1];
+                }
+                s_top_val[0] = ctrl->exact_max;
+                s_top_id[0] = ctrl->exact_idx;
+                if (c_eff < kDhq4SpecBuf) ++c_eff;
+            }
+            s_cnt_after = c_eff;
+            s_max_l = s_top_val[0];
+            s_tail_sum = 0.0;
+        }
+        __syncthreads();
+
+        const int cnt_eff = s_cnt_after;
+        const float max_l = s_max_l;
+        const int top_eff = (cnt_eff < kernels::kSpecMaxCand) ? cnt_eff : kernels::kSpecMaxCand;
+
+        // Parallel FP64 exp for top-64; skip 2048-elem tail exp whenever exact upper bound proves cand_sum <= exact_sum
+        if (top_p_cfg < 1.0f && cnt_eff > 1) {
+            if (tid < top_eff) {
+                s_exp[tid] = exp(double(s_top_val[tid] - max_l));
+            }
+            __syncthreads();
+            if (tid == 0) {
+                const int keep0 = (top_k_cfg > 0 && top_k_cfg < cnt_eff) ? top_k_cfg : cnt_eff;
+                const int lim0 = (keep0 < top_eff) ? keep0 : top_eff;
+                double tsum = 0.0;
+                for (int i = 0; i < lim0; ++i) tsum += s_exp[i];
+                s_top64_sum = tsum;
+                int need = 0;
+                if (top_k_cfg == 0 && cnt > kernels::kSpecMaxCand) {
+                    const double ub =
+                        tsum + double(cnt - kernels::kSpecMaxCand) * s_exp[kernels::kSpecMaxCand - 1] * (1.0 + 1e-12);
+                    if (ub > double(ctrl->exact_sum)) need = 1;
+                }
+                s_need_tail = need;
+            }
+            __syncthreads();
+            if (s_need_tail) {
+                double loc_tail = 0.0;
+                for (int i = tid; i < cnt; i += 256) {
+                    if (s_id[i] >= 0) loc_tail += exp(double(s_val[i] - max_l));
+                }
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) loc_tail += __shfl_xor_sync(0xffffffffu, loc_tail, off, 32);
+                if (lane == 0) s_wsum_d[warp] = loc_tail;
+                __syncthreads();
+                if (tid == 0) {
+                    double ts = 0.0;
+                    for (int w = 0; w < 8; ++w) ts += s_wsum_d[w];
+                    s_tail_sum = ts;
+                }
+                __syncthreads();
+            }
+        }
+
+        if (tid == 0) {
+            int keep = (top_k_cfg > 0 && top_k_cfg < cnt_eff) ? top_k_cfg : cnt_eff;
+            const int lim_top = (keep < top_eff) ? keep : top_eff;
+
+            if (top_p_cfg < 1.0f && keep > 1) {
+                double cand_sum = s_top64_sum;
+                if (s_need_tail) cand_sum += s_tail_sum;
+                const double denom = (top_k_cfg == 0) ? fmax(double(ctrl->exact_sum), cand_sum) : cand_sum;
+                if (denom > 0.0) {
+                    double cum = 0.0;
+                    int new_keep = lim_top;
+                    for (int i = 0; i < lim_top; ++i) {
+                        cum += s_exp[i] / denom;
+                        if (cum >= double(top_p_cfg)) {
+                            new_keep = i + 1;
+                            break;
+                        }
+                    }
+                    keep = new_keep;
+                }
+            }
+
+            if (keep > top_eff) keep = top_eff;
+
+            const float min_p = d_spec->min_p;
+            if (min_p > 0.0f && keep > 1) {
+                const float floor_l = max_l + logf(min_p);
+                int new_keep = 1;
+                while (new_keep < keep && s_top_val[new_keep] >= floor_l) ++new_keep;
+                keep = new_keep;
+            }
+            s_final_keep = keep;
+        }
+        __syncthreads();
+
+        const int keep = s_final_keep;
+        const float temperature = d_spec->temperature;
+        const float inv_t = 1.0f / temperature;
+        if (tid < keep) {
+            s_p_f32[tid] = float(exp(double((s_top_val[tid] - max_l) * inv_t)));
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            double sum_p = 0.0;
+            for (int i = 0; i < keep; ++i) sum_p += double(s_p_f32[i]);
+            const double inv_sum_p = (sum_p > 0.0) ? (1.0 / sum_p) : 0.0;
+            for (int i = 0; i < keep; ++i) s_p_f32[i] = float(double(s_p_f32[i]) * inv_sum_p);
+
+            const double target = double(d_spec->u);
+            double acc = 0.0;
+            int chosen = keep - 1;
+            for (int i = 0; i < keep; ++i) {
+                acc += double(s_p_f32[i]);
+                if (acc >= target) {
+                    chosen = i;
+                    break;
+                }
+            }
+
+            kernels::DraftDistSlot& ds = d_slots[slot];
+            const int32_t chosen_compact = s_top_id[chosen];
+            const int32_t chosen_real = vocab_dev ? vocab_dev[chosen_compact] : chosen_compact;
+            ds.draft_id = chosen_real;
+            ds.draft_prob = s_p_f32[chosen];
+            ds.count = keep;
+            for (int i = 0; i < keep; ++i) {
+                const int32_t ci = s_top_id[i];
+                ds.id[i] = vocab_dev ? vocab_dev[ci] : ci;
+                ds.prob[i] = s_p_f32[i];
+            }
+
+            out_guess->token = chosen_compact;
+            const float ratio = (s_p_f32[0] > 0.0f) ? fminf(1.0f, s_p_f32[chosen] / s_p_f32[0]) : 1.0f;
+            out_guess->prob = (chosen == 0) ? top1_raw : (top1_raw * powf(ratio, temperature));
+        }
+        return;
+    }
+#endif
 
     int pad = 1;
     while (pad < cnt) pad <<= 1;
@@ -1011,7 +1444,6 @@ __global__ void __launch_bounds__(256) dhq4_split22_spec_finalize_kernel(
         const float top_p = d_spec->top_p;
         const float min_p = d_spec->min_p;
         const float temperature = d_spec->temperature;
-        const float top1_raw = (ctrl->exact_sum > 0.0f) ? (1.0f / ctrl->exact_sum) : 1.0f;
 
         // When draft is already very confident (top1_raw >= 0.90), use 1-hot q = {id[0]: 1.0} (still 100% lossless
         // under Leviathan rejection sampling!) to avoid noisy Q4_0 tail misfires breaking long code streaks.
@@ -1312,7 +1744,12 @@ void q4_draft_head_split22_pick(const void* split22_head, const float* x, void* 
     dhq4_launched("q4_draft_head_split22_stage2");
 
     if (d_spec && d_slots) {
-        dhq4_split22_spec_finalize_kernel<<<1, 256, 0, dhq4_cs(stream)>>>(ctrl, d_spec, vocab_dev, d_slots, out_guess);
+        static const int finalize_fast = [] {
+            const char* v = std::getenv("STRATA_DHQ4_FINALIZE_FAST");
+            return (v != nullptr && (v[0] == '0' || v[0] == 'n' || v[0] == 'N')) ? 0 : 1;
+        }();
+        dhq4_split22_spec_finalize_kernel<<<1, 256, 0, dhq4_cs(stream)>>>(
+            ctrl, d_spec, vocab_dev, d_slots, out_guess, finalize_fast);
         dhq4_launched("q4_draft_head_split22_spec_finalize");
     }
 }

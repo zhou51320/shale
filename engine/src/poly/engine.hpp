@@ -613,8 +613,14 @@ protected:
     virtual void on_keep_replay(bool active) { (void) active; }
     virtual bool gdn_pingpong_enabled() const { return false; }
     virtual bool on_keep_fast(int n, int win) { (void) n; (void) win; return false; }
+    virtual bool keep_bank_copy(void** dst_dev, const void** src_host) const {
+        (void) dst_dev; (void) src_host; return false;
+    }
+    virtual void clear_keep_bank_pending() {}
+    virtual void flush_keep_bank_pending() {}
     virtual void on_state_barrier() {}
     virtual void on_reset() {}
+    static int decode_bubble_v06_mask();
     /// Whether the model has a top-level output_norm.weight tensor (false for Qwen4, which uses output_hc_*).
     virtual bool has_output_norm() const { return true; }
     /// Width in floats of one row stored in hn_ for the draft block (n_embd_ by default; hc * n_embd_ for Qwen4).
@@ -1260,6 +1266,46 @@ protected:
     std::vector<void*> graphs_;   ///< every recorded graph, to destroy
     std::map<std::vector<int>, void*> passes_;   ///< a call's layers recorded as one (run()): by its tokens and
                                                  ///< every layer's head_key()
+    // Shale v0.6 A-2a (STRATA_DECODE_BUBBLE_V06 & 4): zero-alloc O(1) flat caches mirroring passes_ hot entries
+    struct FastPassEntry {
+        bool valid = false;
+        int k0 = 0, k1 = 0, first = 0, n_hk = 0;
+        uint64_t hk_hash = 0;
+        int hk[64] = {};
+        void* pass = nullptr;
+        void* rest = nullptr;
+    };
+    struct FastTailEntry {
+        bool valid = false;
+        int t = 0, mode = 0, raw_h = 0, lent = 0;
+        void* graph = nullptr;
+    };
+    struct FastDrEntry {
+        bool valid = false;
+        int first = 0, n = 0, hk = 0, lent = 0, bank_copy = 0;
+        void* graph = nullptr;
+    };
+    struct FastMtpEntry {
+        bool valid = false;
+        int step0 = 0, hk = 0, spec = 0;
+        void* graph = nullptr;
+    };
+    static constexpr int kFastPassSlots = 32;
+    static constexpr int kFastTailSlots = 16;
+    static constexpr int kFastDrSlots   = 32;
+    static constexpr int kFastMtpSlots  = 16;
+    FastPassEntry fast_pass_[kFastPassSlots] = {};
+    FastTailEntry fast_tail_[kFastTailSlots] = {};
+    FastDrEntry   fast_dr_[kFastDrSlots]     = {};
+    FastMtpEntry  fast_mtp_[kFastMtpSlots]   = {};
+    bool st_synced_ = false;
+    bool dr_buf_synced_ = false;
+    void clear_fast_graph_caches() {
+        for (auto& e : fast_pass_) e.valid = false;
+        for (auto& e : fast_tail_) e.valid = false;
+        for (auto& e : fast_dr_) e.valid = false;
+        for (auto& e : fast_mtp_) e.valid = false;
+    }
     /// step()'s layers and logits recorded as one: by its rows, each row's sequence, guess and head_key()s
     std::map<std::vector<int>, void*> step_passes_;
     /// step_replay()'s recordings: the step that last launched each one (step_no_)

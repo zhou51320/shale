@@ -175,17 +175,16 @@ jobs:
           The Qwen4 mmproj image encoder is not included: set MMPROJ_PATH to your existing local mmproj-BF16.gguf.
 
           model-data/ is generated runtime data; do not copy model weights into it. It starts empty.
-          1. Build the matching tokenizer and Chinese/English 131K draft vocabulary offline from the IQ3_S first shard:
+          1. Build the matching tokenizer and wave-aligned 80,512-entry bilingual draft vocabulary offline from the IQ3_S first shard:
              tools/prepare_qwen4_draft_vocab.sh /path/to/model-dir/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf
-             This creates model-data/tokenizer/ and model-data/qwen4-draft-131072-enzh.bin.
-          2. Start text-only API serving for DeepSeek Harness (the default):
-             MODEL_PATH=/path/to/model-dir/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf tools/run_qwen4_server.sh
-             The first launch writes model-data/serve-config.json using those absolute paths.
-             The default API address is http://127.0.0.1:8080. Set HOST only if you intend to expose it on your LAN.
-          3. To enable image input for DeepSeek Harness, point at your local mmproj and choose the encoder:
-             VISION_MODE=gpu MMPROJ_PATH=/path/to/mmproj-BF16.gguf MODEL_PATH=/path/to/model-dir/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf tools/run_qwen4_server.sh
-             Use VISION_MODE=cpu for image encoding on the E5 CPU (slower, no vision VRAM use), or VISION_MODE=off for text-only service.
-             GPU mode uses about 1.6 GiB for the reader. The default is off. Modes are written into model-data/serve-config.json.
+             This creates model-data/tokenizer/ and model-data/qwen4-draft-80512-bilingual.bin.
+          2. Edit config/qwen4-iq3-s-vision.json once: set model and mmproj paths. Keep vision.gpu=false on a 22 GB card;
+             Shale v0.6 warns that a GPU vision tower can use about 1.1 GiB and conflict with the 256K resident KV cache.
+             The launcher reads this fixed config and never regenerates or overwrites it.
+          3. Start API serving for DeepSeek Harness:
+             ./run-qwen4iq3.sh
+             The default API address is http://127.0.0.1:8080. Engine diagnostics are saved to model-data/shale-engine.log.
+             Copy the JSON to create separate CPU-vision or text-only profiles; remove the vision section for text only.
           4. For direct CLI use (text only):
              MODEL_PATH=/path/to/model-dir/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf tools/run_qwen4_cli.sh --prompt "Hello" --max-new 128
 

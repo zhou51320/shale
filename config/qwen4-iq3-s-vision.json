@@ -1,5 +1,5 @@
 {
-  "_comment": "Edit model, tokenizer, draft vocabulary, and vision paths for this machine. The launcher reads this file without regenerating it.",
+  "_comment": "Shale v0.6. Edit model, tokenizer, draft vocabulary, and vision paths for this machine. The launcher reads this file without regenerating it.",
   "exe": "engine/strata-poly",
   "cwd": ".",
   "model": "/path/to/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
@@ -7,6 +7,9 @@
   "host": "127.0.0.1",
   "port": 8080,
   "log": "model-data/shale-engine.log",
+  "answer_room": false,
+  "min_max_tokens": 32768,
+  "reasoning_loop_recovery": "recover",
   "env": {
     "STRATA_PF_I8MMA_TURING": "1",
     "STRATA_Q8_V70": "1",
@@ -23,12 +26,19 @@
     "STRATA_Q6K_IMMA_ALLM": "1",
     "STRATA_DENSE_SPLITK4": "1",
     "STRATA_QSA_INDEX_OPT": "1",
-    "STRATA_GDN_MMA": "1"
+    "STRATA_GDN_MMA": "1",
+    "STRATA_PF_LONGCTX_V06": "3",
+    "STRATA_MOE_CTA_V06": "1",
+    "STRATA_PF_512K_V06": "1",
+    "STRATA_DHQ4_FINALIZE_FAST": "1",
+    "STRATA_DECODE_BUBBLE_V06": "15",
+    "STRATA_DEC_512K_V06": "3",
+    "STRATA_BF16_GEMV_V06": "3"
   },
   "args": [
     "--model", "/path/to/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
     "--kv", "q8_0",
-    "--kv-resident", "131072",
+    "--kv-resident", "262144",
     "--max-context", "524288",
     "--prompt-batch", "2048",
     "--lookup", "3",
@@ -36,13 +46,14 @@
     "--vram-pool",
     "--expert-swaps", "0",
     "--cpu-share", "0",
-    "--draft-vocab-file", "model-data/qwen4-draft-131072-enzh.bin"
+    "--draft-vocab-file", "model-data/qwen4-draft-80512-bilingual.bin"
   ],
   "vision": {
     "exe": "engine/strata-vision",
     "mmproj": "/path/to/mmproj-Qwen4-35B-A3B-BF16.gguf",
     "model": "/path/to/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
-    "gpu": true,
-    "max_tokens": 1024
+    "gpu": false,
+    "max_tokens": 300,
+    "threads": 12
   }
 }

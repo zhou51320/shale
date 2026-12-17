@@ -926,6 +926,7 @@ int qsa_union_mode() {
         if (v == nullptr || v[0] == '\0') return 8;
         const int x = std::atoi(v);
         if (x <= 0) return 0;
+        if (x == 4) return 4;
         if (x == 16) return 16;
         return 8;
     }();
@@ -948,7 +949,7 @@ qsa_build_union_kernel(const int32_t* __restrict__ sel_ids, int sel_cap,
                        const int32_t* __restrict__ sel_count, int rows,
                        int32_t* __restrict__ u_cells, uint16_t* __restrict__ u_masks,
                        int32_t* __restrict__ u_counts, int u_cap) {
-    static_assert(T_GRP == 8 || T_GRP == 16);
+    static_assert(T_GRP == 4 || T_GRP == 8 || T_GRP == 16);
     using MaskT = typename std::conditional<(T_GRP <= 8), uint8_t, uint16_t>::type;
     constexpr int WIN       = (T_GRP <= 8) ? 16384 : 8192;  // 16 KiB SMEM => 4 CTAs/SM on sm_75
     constexpr int kBmBytes  = WIN * (int) sizeof(MaskT);
@@ -1468,7 +1469,7 @@ fattn_q8_fp16tc_qsa_union_sm75_kernel(FattnQsaUnionParams p) {
 template <int D, int GQA, int BR, int Bc, bool HYBRID_UVA = false, bool DUAL_KV_SMEM = false>
 __global__ void __launch_bounds__((BR / 16) * 32, 1)
 fattn_q8_fp16tc_qsa_union_m14_sm75_kernel(FattnQsaUnionParams p) {
-    static_assert(D == 256 && GQA == 8 && BR == 64);
+    static_assert(D == 256 && GQA == 8 && (BR == 32 || BR == 64));
     static_assert(Bc == 16 || Bc == 32);
     static_assert(!DUAL_KV_SMEM || Bc == 16);
     constexpr int NT           = (BR / 16) * 32;  // 128
@@ -1806,6 +1807,8 @@ void configure_fattn_attrs_once() {
         cfg(fattn_q8_fp16tc_qsa_union_sm75_kernel<64,  4,  64, 64, true>,   8192);
         cfg(fattn_q8_fp16tc_qsa_union_m14_sm75_kernel<256, 8, 64, 16, false, true>,  16384);
         cfg(fattn_q8_fp16tc_qsa_union_m14_sm75_kernel<256, 8, 64, 16, true,  true>,  16384);
+        cfg(fattn_q8_fp16tc_qsa_union_m14_sm75_kernel<256, 8, 32, 16, false, true>,  16384);
+        cfg(fattn_q8_fp16tc_qsa_union_m14_sm75_kernel<256, 8, 32, 16, true,  true>,  16384);
         cudaGetLastError();
     });
 }
@@ -1881,19 +1884,23 @@ bool launch_qsa_union_cfg(const float* q, Kvq8 kq8, Kvq8 vq8,
             (long long) pos, at, u_cap, slice_rows, n_head, kv_heads,
             scale * kLog2E, ring_mask, std::max(16, hot_margin)
         };
-        if constexpr (D == 256 && GQA == 8 && BR == 64 && Bc == 32) {
+        if constexpr (D == 256 && GQA == 8 && (BR == 32 || BR == 64) && Bc == 32) {
             if (fattn_m14_opt_mask() & 4) {
                 if (hybrid_uva)
-                    fattn_q8_fp16tc_qsa_union_m14_sm75_kernel<256, 8, 64, 16, true, true><<<dim3(slice_groups, kv_heads), NT, 16384, s>>>(p);
+                    fattn_q8_fp16tc_qsa_union_m14_sm75_kernel<256, 8, BR, 16, true, true><<<dim3(slice_groups, kv_heads), NT, 16384, s>>>(p);
                 else
-                    fattn_q8_fp16tc_qsa_union_m14_sm75_kernel<256, 8, 64, 16, false, true><<<dim3(slice_groups, kv_heads), NT, 16384, s>>>(p);
+                    fattn_q8_fp16tc_qsa_union_m14_sm75_kernel<256, 8, BR, 16, false, true><<<dim3(slice_groups, kv_heads), NT, 16384, s>>>(p);
                 continue;
             }
         }
-        if (hybrid_uva)
-            fattn_q8_fp16tc_qsa_union_sm75_kernel<D, GQA, BR, Bc, true><<<dim3(slice_groups, kv_heads), NT, smem, s>>>(p);
-        else
-            fattn_q8_fp16tc_qsa_union_sm75_kernel<D, GQA, BR, Bc, false><<<dim3(slice_groups, kv_heads), NT, smem, s>>>(p);
+        if constexpr (BR >= 64) {
+            if (hybrid_uva)
+                fattn_q8_fp16tc_qsa_union_sm75_kernel<D, GQA, BR, Bc, true><<<dim3(slice_groups, kv_heads), NT, smem, s>>>(p);
+            else
+                fattn_q8_fp16tc_qsa_union_sm75_kernel<D, GQA, BR, Bc, false><<<dim3(slice_groups, kv_heads), NT, smem, s>>>(p);
+        } else {
+            return false;
+        }
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
@@ -1914,6 +1921,11 @@ bool launch_qsa_dim(const float* q, Kvq8 kq8, Kvq8 vq8,
     if (u_mode != 0 && scratch_buf != nullptr && scratch_floats > 0) {
         constexpr int Bc = (D == 256) ? 32 : 64;
         if (G == 8) {
+            if (u_mode == 4 && D == 256 && (fattn_m14_opt_mask() & 4)) {
+                if (launch_qsa_union_cfg<256, 8, 32, 32>(q, kq8, vq8, sel_ids, sel_cap, sel_count, out, n_head, kv_heads,
+                                                         rows, scale, ring_mask, s, pos, at, hot_margin, scratch_buf, scratch_floats))
+                    return true;
+            }
             if (u_mode == 8 && D == 256) {
                 if (launch_qsa_union_cfg<256, 8, 64, 32>(q, kq8, vq8, sel_ids, sel_cap, sel_count, out, n_head, kv_heads,
                                                          rows, scale, ring_mask, s, pos, at, hot_margin, scratch_buf, scratch_floats))

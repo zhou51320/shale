@@ -25,6 +25,7 @@ import argparse
 import collections
 import glob
 import json
+import math
 import pathlib
 import re
 import struct
@@ -79,6 +80,102 @@ def cjk_ids(tok):
     return out
 
 
+_PUNCT_SYM_MD_RE = re.compile(
+    r'^[\s!"#$%&\'()*+,\-./:;<=>?@\[\\\]^_`{|}~'
+    r'\u00a0-\u00ff\u0370-\u03ff\u2000-\u2bff\u3000-\u303f\uff00-\uffef'
+    r'\U0001f300-\U0001faff]+$'
+)
+_CJK_HAN_RE = re.compile(r'[\u3400-\u9fff]')
+
+
+def build_bilingual_balanced(tok, cnt: collections.Counter, k: int, cjk_share: float, boost_weight: float):
+    """Build a compact EN+ZH+Code draft vocabulary using BPE-merge-order prior + corpus frequency boost.
+
+    Preserves a fixed structural core (single bytes, special tokens, UTF-8 partial pieces, and
+    punctuation/Markdown/box-drawing/math/Greek/emoji symbols), excludes non-EN/ZH scripts,
+    and allocates the remaining budget between CJK Han tokens and ASCII word/code tokens.
+    """
+    n_vocab = len(tok.tokens)
+    token_types = getattr(tok, 'token_types', None)
+    special_vals = set(getattr(tok, 'special_tokens', {}).values())
+    cats = collections.defaultdict(list)
+    for i in range(n_vocab):
+        raw = tok.tokens[i]
+        try:
+            s = tok.decode([i])
+        except Exception:
+            s = ''
+        is_special = (
+            (token_types is not None and i < len(token_types) and token_types[i] != 1)
+            or (i in special_vals)
+            or (raw.startswith('<|') and raw.endswith('|>'))
+        )
+        if is_special:
+            c = 'special'
+        elif i < 256:
+            c = 'byte'
+        elif '\ufffd' in s:
+            c = 'utf8_partial'
+        elif _CJK_HAN_RE.search(s):
+            c = 'cjk'
+        elif s and _PUNCT_SYM_MD_RE.match(s):
+            c = 'punct_sym_md'
+        elif s and s.isascii():
+            c = 'ascii_word'
+        else:
+            c = 'other_lang'
+        cats[c].append(i)
+
+    fixed = cats['byte'] + cats['special'] + cats['utf8_partial'] + cats['punct_sym_md']
+    fixed_set = set(fixed)
+    rem = max(0, k - len(fixed_set))
+    n_cjk = min(len(cats['cjk']), int(round(rem * cjk_share)))
+    n_asc = min(len(cats['ascii_word']), rem - n_cjk)
+    # If ASCII pool ran out, shift leftover to CJK (or vice versa)
+    if n_cjk + n_asc < rem:
+        extra = rem - (n_cjk + n_asc)
+        add_cjk = min(len(cats['cjk']) - n_cjk, extra)
+        n_cjk += add_cjk
+        extra -= add_cjk
+        add_asc = min(len(cats['ascii_word']) - n_asc, extra)
+        n_asc += add_asc
+
+    if boost_weight > 0.0 and cnt:
+        cjk_ranked = [
+            tid for _, tid in sorted(
+                enumerate(cats['cjk']),
+                key=lambda kv: (kv[0] - boost_weight * math.log1p(cnt[kv[1]]), kv[1]),
+            )
+        ]
+        asc_ranked = [
+            tid for _, tid in sorted(
+                enumerate(cats['ascii_word']),
+                key=lambda kv: (kv[0] - boost_weight * math.log1p(cnt[kv[1]]), kv[1]),
+            )
+        ]
+    else:
+        cjk_ranked = cats['cjk']
+        asc_ranked = cats['ascii_word']
+
+    chosen = []
+    seen = set()
+    for seq in (fixed, cjk_ranked[:n_cjk], asc_ranked[:n_asc]):
+        for tid in seq:
+            if tid not in seen:
+                seen.add(tid)
+                chosen.append(tid)
+
+    # Order output in descending corpus frequency, then ascending BPE ID for cache/read locality
+    chosen.sort(key=lambda i: (-cnt[i], i))
+    stats = {
+        'fixed_core': len(fixed_set),
+        'selected_cjk': n_cjk,
+        'selected_ascii': n_asc,
+        'excluded_other_lang': len(cats['other_lang']),
+    }
+    return chosen[:k], stats
+
+
 def coverage(ids, top):
     n = len(ids)
     return (sum(1 for i in ids if i in top) / n, sum(1 for i in ids if i not in top)) if n else (1.0, 0)
@@ -102,15 +199,37 @@ def main():
     ap.add_argument('--max-mb', type=float, default=32.0, help='Maximum corpus budget in MB (default: 32.0)')
     ap.add_argument(
         '--mode',
-        choices=('freq', 'cjk-hybrid'),
+        choices=('freq', 'cjk-hybrid', 'bilingual-balanced'),
         default='cjk-hybrid',
-        help='Selection mode: cjk-hybrid (recommended EN+ZH bilingual) or freq',
+        help='Selection mode: cjk-hybrid, freq, or bilingual-balanced (compact EN+ZH+Code with BPE prior)',
+    )
+    ap.add_argument(
+        '--cjk-share',
+        type=float,
+        default=0.35,
+        help='CJK share of variable budget in bilingual-balanced mode (default: 0.35)',
+    )
+    ap.add_argument(
+        '--boost-weight',
+        type=float,
+        default=6000.0,
+        help='Corpus log1p-frequency rank boost in bilingual-balanced mode (default: 6000.0; 0=pure BPE prior)',
+    )
+    ap.add_argument(
+        '--wave-align',
+        type=int,
+        default=0,
+        help='Optional row-count alignment multiple (e.g. 2176 for 68-SM x 32-row Turing wave; 0=disabled)',
     )
     ap.add_argument('--outs-dir', default=None, help='Optional directory of extra *.txt model outputs to mix in')
     ap.add_argument('--val', nargs='*', default=None, help='Optional validation text files/dirs')
     ap.add_argument('--no-outs', action='store_true', help='Ignore --outs-dir even if specified')
     ap.add_argument('--report', default=None, help='Optional path to write JSON coverage report')
     a = ap.parse_args()
+
+    target_k = a.k
+    if a.wave_align > 0:
+        target_k = max(a.wave_align, (target_k // a.wave_align) * a.wave_align)
 
     tok = load_tokenizer(a.tokenizer)
     text = read_corpus(a.corpus, a.max_mb)
@@ -139,20 +258,23 @@ def main():
         val_text = ''
     val_ids = tok.encode(val_text) if val_text else []
 
-    if a.mode == 'cjk-hybrid':
+    extra_stats = {}
+    if a.mode == 'bilingual-balanced':
+        top_ids, extra_stats = build_bilingual_balanced(tok, cnt, target_k, a.cjk_share, a.boost_weight)
+    elif a.mode == 'cjk-hybrid':
         cj = cjk_ids(tok)
         ordered = sorted(cj, key=lambda i: -cnt[i])
         seen = set(ordered)
         ordered += sorted((i for i in cnt if i not in seen), key=lambda i: -cnt[i])
-        top_ids = ordered[:a.k]
+        top_ids = ordered[:target_k]
     else:
-        top_ids = [i for i, _ in cnt.most_common(a.k)]
+        top_ids = [i for i, _ in cnt.most_common(target_k)]
 
     # If unique corpus/CJK tokens are fewer than K, backfill in ascending base-ID order
     # (in Qwen4, [0..95k) covers English/code/bytes) so the draft table has exactly K rows.
-    if len(top_ids) < a.k:
+    if len(top_ids) < target_k:
         have = set(top_ids)
-        top_ids += [i for i in range(len(tok.tokens)) if i not in have][:a.k - len(top_ids)]
+        top_ids += [i for i in range(len(tok.tokens)) if i not in have][:target_k - len(top_ids)]
 
     out_path = pathlib.Path(a.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -172,6 +294,10 @@ def main():
         'val_missing_occurrences': miss,
         'out': str(out_path),
     }
+    if extra_stats:
+        rep['bilingual_stats'] = extra_stats
+        rep['cjk_share'] = a.cjk_share
+        rep['boost_weight'] = a.boost_weight
     print(json.dumps(rep, indent=2))
     if a.report:
         pathlib.Path(a.report).write_text(json.dumps(rep, indent=2) + '\n', encoding='utf-8')

@@ -371,12 +371,276 @@ static bool poly_dense_v05_on() {
 #endif
 }
 
+// Shale v0.6 A-3a: Low-register Split-K BF16 GEMV (K_WARPS=4/8, #pragma unroll 1 -> REG<=64, STACK=0, LOCAL=0).
+// Covers both M=1 (replacing scalar gemv_kernel/gemv_pair_kernel) and M=2..8 small/medium n_out shapes.
+template<int NCOLS, int K_WARPS>
+__launch_bounds__(K_WARPS * 32)
+__global__ void gemv_rows_bf16_v06_sk_kernel(const uint16_t* __restrict__ w1, const uint16_t* __restrict__ w2,
+                                             const float* __restrict__ x, float* __restrict__ y1, float* __restrict__ y2,
+                                             int n_in, int n_out1, int n_out2) {
+    const int warp = int(threadIdx.x >> 5);
+    const int lane = int(threadIdx.x & 31);
+    const int o_all = int(blockIdx.x);
+    if (o_all >= n_out1 + n_out2) return;
+    const bool second = o_all >= n_out1;
+    const int o = second ? (o_all - n_out1) : o_all;
+    const int n_out = second ? n_out2 : n_out1;
+    const int n4 = n_in >> 2;
+    const uint2* wrow = reinterpret_cast<const uint2*>((second ? w2 : w1) + size_t(o) * n_in);
+    float acc[NCOLS];
+#pragma unroll
+    for (int t = 0; t < NCOLS; ++t) acc[t] = 0.0f;
+#pragma unroll 1
+    for (int j = warp * 32 + lane; j < n4; j += K_WARPS * 32) {
+        const uint2 wv = __ldcs(wrow + j);
+        const float w0 = __uint_as_float(wv.x << 16);
+        const float w1f = __uint_as_float(wv.x & 0xffff0000u);
+        const float w2f = __uint_as_float(wv.y << 16);
+        const float w3 = __uint_as_float(wv.y & 0xffff0000u);
+#pragma unroll
+        for (int t = 0; t < NCOLS; ++t) {
+            const float4 xa = __ldg(reinterpret_cast<const float4*>(x + size_t(t) * n_in) + j);
+            acc[t] = fmaf(w0, xa.x, acc[t]);
+            acc[t] = fmaf(w1f, xa.y, acc[t]);
+            acc[t] = fmaf(w2f, xa.z, acc[t]);
+            acc[t] = fmaf(w3, xa.w, acc[t]);
+        }
+    }
+    __shared__ float s_part[K_WARPS][NCOLS];
+#pragma unroll
+    for (int t = 0; t < NCOLS; ++t) {
+        const float s = warp_sum(acc[t]);
+        if (lane == 0) s_part[warp][t] = s;
+    }
+    __syncthreads();
+    if (warp == 0 && lane < NCOLS) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int w = 0; w < K_WARPS; ++w) sum += s_part[w][lane];
+        float* const yo = second ? y2 : y1;
+        yo[size_t(lane) * n_out + o] = sum;
+    }
+}
+
+// Shale v0.6 A-3a: 128-bit uint4 4-Row Split-K BF16 GEMV (4x input x reuse + streaming __ldcs weights).
+// Optimal for small n_tot (e.g. 64) and large M=5..8 wide projections (e.g. 10240x2048 ple_key+ple_value).
+template<int NCOLS, int K_WARPS>
+__launch_bounds__(K_WARPS * 32)
+__global__ void gemv_rows_bf16_v06_u4_4r_sk_kernel(const uint16_t* __restrict__ w1, const uint16_t* __restrict__ w2,
+                                                   const float* __restrict__ x, float* __restrict__ y1, float* __restrict__ y2,
+                                                   int n_in, int n_out1, int n_out2) {
+    const int warp = int(threadIdx.x >> 5);
+    const int lane = int(threadIdx.x & 31);
+    const int n_tot = n_out1 + n_out2;
+    const int o0 = int(blockIdx.x) * 4;
+    if (o0 >= n_tot) return;
+    const int o1 = min(o0 + 1, n_tot - 1);
+    const int o2 = min(o0 + 2, n_tot - 1);
+    const int o3 = min(o0 + 3, n_tot - 1);
+    const auto row_ptr = [&](int oa) -> const uint4* {
+        const bool sec = oa >= n_out1;
+        const int r = sec ? (oa - n_out1) : oa;
+        return reinterpret_cast<const uint4*>((sec ? w2 : w1) + size_t(r) * n_in);
+    };
+    const uint4* wr0 = row_ptr(o0);
+    const uint4* wr1 = row_ptr(o1);
+    const uint4* wr2 = row_ptr(o2);
+    const uint4* wr3 = row_ptr(o3);
+    const int n8 = n_in >> 3;
+    float a0[NCOLS], a1[NCOLS], a2[NCOLS], a3[NCOLS];
+#pragma unroll
+    for (int t = 0; t < NCOLS; ++t) { a0[t] = 0.f; a1[t] = 0.f; a2[t] = 0.f; a3[t] = 0.f; }
+#pragma unroll 1
+    for (int j = warp * 32 + lane; j < n8; j += K_WARPS * 32) {
+        const uint4 v0 = __ldcs(wr0 + j);
+        const uint4 v1 = __ldcs(wr1 + j);
+        const uint4 v2 = __ldcs(wr2 + j);
+        const uint4 v3 = __ldcs(wr3 + j);
+        const int xj = j << 1;
+#pragma unroll
+        for (int t = 0; t < NCOLS; ++t) {
+            const float4 xa = __ldg(reinterpret_cast<const float4*>(x + size_t(t) * n_in) + xj);
+            a0[t] = fmaf(__uint_as_float(v0.x << 16), xa.x, a0[t]);
+            a0[t] = fmaf(__uint_as_float(v0.x & 0xffff0000u), xa.y, a0[t]);
+            a0[t] = fmaf(__uint_as_float(v0.y << 16), xa.z, a0[t]);
+            a0[t] = fmaf(__uint_as_float(v0.y & 0xffff0000u), xa.w, a0[t]);
+            a1[t] = fmaf(__uint_as_float(v1.x << 16), xa.x, a1[t]);
+            a1[t] = fmaf(__uint_as_float(v1.x & 0xffff0000u), xa.y, a1[t]);
+            a1[t] = fmaf(__uint_as_float(v1.y << 16), xa.z, a1[t]);
+            a1[t] = fmaf(__uint_as_float(v1.y & 0xffff0000u), xa.w, a1[t]);
+            a2[t] = fmaf(__uint_as_float(v2.x << 16), xa.x, a2[t]);
+            a2[t] = fmaf(__uint_as_float(v2.x & 0xffff0000u), xa.y, a2[t]);
+            a2[t] = fmaf(__uint_as_float(v2.y << 16), xa.z, a2[t]);
+            a2[t] = fmaf(__uint_as_float(v2.y & 0xffff0000u), xa.w, a2[t]);
+            a3[t] = fmaf(__uint_as_float(v3.x << 16), xa.x, a3[t]);
+            a3[t] = fmaf(__uint_as_float(v3.x & 0xffff0000u), xa.y, a3[t]);
+            a3[t] = fmaf(__uint_as_float(v3.y << 16), xa.z, a3[t]);
+            a3[t] = fmaf(__uint_as_float(v3.y & 0xffff0000u), xa.w, a3[t]);
+        }
+#pragma unroll
+        for (int t = 0; t < NCOLS; ++t) {
+            const float4 xb = __ldg(reinterpret_cast<const float4*>(x + size_t(t) * n_in) + xj + 1);
+            a0[t] = fmaf(__uint_as_float(v0.z << 16), xb.x, a0[t]);
+            a0[t] = fmaf(__uint_as_float(v0.z & 0xffff0000u), xb.y, a0[t]);
+            a0[t] = fmaf(__uint_as_float(v0.w << 16), xb.z, a0[t]);
+            a0[t] = fmaf(__uint_as_float(v0.w & 0xffff0000u), xb.w, a0[t]);
+            a1[t] = fmaf(__uint_as_float(v1.z << 16), xb.x, a1[t]);
+            a1[t] = fmaf(__uint_as_float(v1.z & 0xffff0000u), xb.y, a1[t]);
+            a1[t] = fmaf(__uint_as_float(v1.w << 16), xb.z, a1[t]);
+            a1[t] = fmaf(__uint_as_float(v1.w & 0xffff0000u), xb.w, a1[t]);
+            a2[t] = fmaf(__uint_as_float(v2.z << 16), xb.x, a2[t]);
+            a2[t] = fmaf(__uint_as_float(v2.z & 0xffff0000u), xb.y, a2[t]);
+            a2[t] = fmaf(__uint_as_float(v2.w << 16), xb.z, a2[t]);
+            a2[t] = fmaf(__uint_as_float(v2.w & 0xffff0000u), xb.w, a2[t]);
+            a3[t] = fmaf(__uint_as_float(v3.z << 16), xb.x, a3[t]);
+            a3[t] = fmaf(__uint_as_float(v3.z & 0xffff0000u), xb.y, a3[t]);
+            a3[t] = fmaf(__uint_as_float(v3.w << 16), xb.z, a3[t]);
+            a3[t] = fmaf(__uint_as_float(v3.w & 0xffff0000u), xb.w, a3[t]);
+        }
+    }
+    __shared__ float sp[K_WARPS][4][NCOLS];
+#pragma unroll
+    for (int t = 0; t < NCOLS; ++t) {
+        const float s0 = warp_sum(a0[t]);
+        const float s1 = warp_sum(a1[t]);
+        const float s2 = warp_sum(a2[t]);
+        const float s3 = warp_sum(a3[t]);
+        if (lane == 0) { sp[warp][0][t] = s0; sp[warp][1][t] = s1; sp[warp][2][t] = s2; sp[warp][3][t] = s3; }
+    }
+    __syncthreads();
+    if (warp == 0 && lane < 4 * NCOLS) {
+        const int r = lane / NCOLS;
+        const int t = lane - r * NCOLS;
+        const int oa = o0 + r;
+        if (oa < n_tot) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int wi = 0; wi < K_WARPS; ++wi) sum += sp[wi][r][t];
+            const bool sec = oa >= n_out1;
+            const int ro = sec ? (oa - n_out1) : oa;
+            const int no = sec ? n_out2 : n_out1;
+            (sec ? y2 : y1)[size_t(t) * no + ro] = sum;
+        }
+    }
+}
+
+static int poly_bf16_gemv_v06_mask() {
+#if !defined(__HIPCC__)
+    static const int mask = [] {
+        if (!poly_decode_kernels_sm75_on()) return 0;
+        const char* v = std::getenv("STRATA_BF16_GEMV_V06");
+        if (v == nullptr || v[0] == '\0') return 3;   // bit0=M2..8, bit1=M1
+        const int x = std::atoi(v);
+        return x <= 0 ? 0 : x;
+    }();
+    return mask;
+#else
+    return 0;
+#endif
+}
+
+template<int K_WARPS>
+static void launch_gemv_bf16_v06_sk(const uint16_t* w1, const uint16_t* w2, const float* x,
+                                    float* y1, float* y2, int n_in, int n_out1, int n_out2,
+                                    int rows, cudaStream_t s) {
+    const unsigned grid = (unsigned) (n_out1 + n_out2);
+    const unsigned th = (unsigned) (K_WARPS * 32);
+    switch (rows) {
+    case 1: gemv_rows_bf16_v06_sk_kernel<1, K_WARPS><<<grid, th, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2); break;
+    case 2: gemv_rows_bf16_v06_sk_kernel<2, K_WARPS><<<grid, th, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2); break;
+    case 3: gemv_rows_bf16_v06_sk_kernel<3, K_WARPS><<<grid, th, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2); break;
+    case 4: gemv_rows_bf16_v06_sk_kernel<4, K_WARPS><<<grid, th, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2); break;
+    case 5: gemv_rows_bf16_v06_sk_kernel<5, K_WARPS><<<grid, th, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2); break;
+    case 6: gemv_rows_bf16_v06_sk_kernel<6, K_WARPS><<<grid, th, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2); break;
+    case 7: gemv_rows_bf16_v06_sk_kernel<7, K_WARPS><<<grid, th, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2); break;
+    case 8: gemv_rows_bf16_v06_sk_kernel<8, K_WARPS><<<grid, th, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2); break;
+    default: break;
+    }
+}
+
+template<int K_WARPS>
+static void launch_gemv_bf16_v06_u4_4r(const uint16_t* w1, const uint16_t* w2, const float* x,
+                                       float* y1, float* y2, int n_in, int n_out1, int n_out2,
+                                       int rows, cudaStream_t s) {
+    const unsigned grid = (unsigned) ((n_out1 + n_out2 + 3) / 4);
+    const unsigned th = (unsigned) (K_WARPS * 32);
+    switch (rows) {
+    case 1: gemv_rows_bf16_v06_u4_4r_sk_kernel<1, K_WARPS><<<grid, th, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2); break;
+    case 2: gemv_rows_bf16_v06_u4_4r_sk_kernel<2, K_WARPS><<<grid, th, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2); break;
+    case 3: gemv_rows_bf16_v06_u4_4r_sk_kernel<3, K_WARPS><<<grid, th, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2); break;
+    case 4: gemv_rows_bf16_v06_u4_4r_sk_kernel<4, K_WARPS><<<grid, th, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2); break;
+    case 5: gemv_rows_bf16_v06_u4_4r_sk_kernel<5, K_WARPS><<<grid, th, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2); break;
+    case 6: gemv_rows_bf16_v06_u4_4r_sk_kernel<6, K_WARPS><<<grid, th, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2); break;
+    case 7: gemv_rows_bf16_v06_u4_4r_sk_kernel<7, K_WARPS><<<grid, th, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2); break;
+    case 8: gemv_rows_bf16_v06_u4_4r_sk_kernel<8, K_WARPS><<<grid, th, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2); break;
+    default: break;
+    }
+}
+
+static bool try_gemv_m1_bf16_sm75(const uint16_t* w1, const uint16_t* w2, const float* x,
+                                  float* y1, float* y2, int n_in, int n_out1, int n_out2, cudaStream_t s) {
+    if ((poly_bf16_gemv_v06_mask() & 2) == 0 || n_in < 1024 || (n_in & 127) != 0) return false;
+    if ((((uintptr_t) w1 | (uintptr_t) w2) & 7u) != 0u || (((uintptr_t) x) & 15u) != 0u) return false;
+    const int n_tot = n_out1 + n_out2;
+    const bool align16 = ((((uintptr_t) w1 | (uintptr_t) w2) & 15u) == 0u);
+    if (align16 && n_tot <= 96) {
+        launch_gemv_bf16_v06_u4_4r<8>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, 1, s);
+    } else {
+        launch_gemv_bf16_v06_sk<8>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, 1, s);
+    }
+    return true;
+}
+
 static bool try_gemv_rows_bf16_sm75(const uint16_t* w1, const uint16_t* w2, const float* x,
                                     float* y1, float* y2, int n_in, int n_out1, int n_out2,
                                     int rows, cudaStream_t s) {
     if (!poly_decode_kernels_sm75_on() || rows < 2 || rows > 8 || (n_in & 127) != 0) return false;
     if ((((uintptr_t) w1 | (uintptr_t) w2) & 7u) != 0u || (((uintptr_t) x) & 15u) != 0u) return false;
     const int n_tot = n_out1 + n_out2;
+    if ((poly_bf16_gemv_v06_mask() & 1) != 0 && n_in >= 1024) {
+        const bool align16 = ((((uintptr_t) w1 | (uintptr_t) w2) & 15u) == 0u);
+        if (n_tot <= 160) {
+            if (align16 && n_tot <= 96 && rows <= 4)
+                launch_gemv_bf16_v06_u4_4r<4>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, rows, s);
+            else if (align16 && n_tot <= 96 && rows >= 7)
+                launch_gemv_bf16_v06_u4_4r<4>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, rows, s);
+            else
+                launch_gemv_bf16_v06_sk<8>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, rows, s);
+            return true;
+        }
+        if (n_tot <= 320) {
+            launch_gemv_bf16_v06_sk<4>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, rows, s);
+            return true;
+        }
+        if (n_tot <= 768) {
+            if (rows >= 5) {
+                launch_gemv_bf16_v06_sk<4>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, rows, s);
+                return true;
+            }
+            launch_gemv_rows_bf16_sm75_w<4>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, rows, s);
+            return true;
+        }
+        if (n_tot <= 2048) {
+            if (rows == 2)
+                launch_gemv_bf16_v06_sk<8>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, rows, s);
+            else
+                launch_gemv_bf16_v06_sk<4>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, rows, s);
+            return true;
+        }
+        // Wide BF16 projections (e.g. ple_key + ple_value 10240x2048)
+        if (rows == 2) {
+            launch_gemv_bf16_v06_sk<8>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, rows, s);
+            return true;
+        }
+        if (rows <= 4) {
+            launch_gemv_bf16_v06_sk<4>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, rows, s);
+            return true;
+        }
+        if (align16) {
+            launch_gemv_bf16_v06_u4_4r<4>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, rows, s);
+            return true;
+        }
+    }
     if (poly_dense_v05_on() && rows >= 5 && rows <= 8 && n_in >= 1024 && n_tot > 128 && n_tot <= 320) {
         switch (rows) {
         case 5: gemv_rows_bf16_u2_splitk_kernel<5, 2><<<(unsigned) n_tot, 64, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2); break;
@@ -397,6 +661,11 @@ static bool try_gemv_rows_bf16_sm75(const uint16_t* w1, const uint16_t* w2, cons
 template<typename W>
 void gemv(const W* w, const float* x, float* y, int n_in, int n_out, int rows_per_x, int rows, void* stream) {
     const int threads = n_in >= 128 ? sum_threads(n_in) : 32;
+    if (rows_per_x == n_out && rows == 1) {
+        if constexpr (std::is_same_v<W, uint16_t>) {
+            if (try_gemv_m1_bf16_sm75(w, w, x, y, y, n_in, n_out, 0, (cudaStream_t) stream)) return;
+        }
+    }
     if (rows_per_x == n_out && gemv_rows_fit(n_in, threads, rows)) {
         if constexpr (std::is_same_v<W, uint16_t>) {
             if (try_gemv_rows_bf16_sm75(w, w, x, y, y, n_in, n_out, 0, rows, (cudaStream_t) stream)) return;
@@ -4134,6 +4403,14 @@ void gemv_pair(int type, const void* w1, const void* w2, const float* x, float* 
         if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
             throw std::runtime_error(std::string("gemv_pair: ") + cudaGetErrorString(e));
         return;
+    }
+    if (rows == 1 && type == 1) {
+        if (try_gemv_m1_bf16_sm75((const uint16_t*) w1, (const uint16_t*) w2, x, y1, y2, n_in, n_out1, n_out2,
+                                  cs(stream))) {
+            if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+                throw std::runtime_error(std::string("gemv_pair: ") + cudaGetErrorString(e));
+            return;
+        }
     }
     const dim3 grid(n_out1 + n_out2, rows);
     if (type == 1)

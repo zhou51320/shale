@@ -1,5 +1,5 @@
 {
-  "_comment": "Shale v0.5 Hardware-Verified Preset for Modded RTX 2080 Ti 22GB (sm_75, 7400 MHz MEM / +90 MHz GR). Replace /path/to/... placeholders before launching.",
+  "_comment": "Shale v0.6 Hardware-Verified Preset for Modded RTX 2080 Ti 22GB (sm_75, 7400 MHz MEM / +90 MHz GR). Replace /path/to/... placeholders before launching.",
   "exe": "./build-shale-sm75/strata-poly",
   "model": "/path/to/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-abliterated-00001-of-00002.gguf",
   "tokenizer": "/path/to/qwen4/tokenizer",
@@ -9,6 +9,9 @@
     "temperature": 0.7,
     "top_p": 0.9
   },
+  "answer_room": false,
+  "min_max_tokens": 32768,
+  "reasoning_loop_recovery": "recover",
   "env": {
     "STRATA_PF_I8MMA_TURING": "1",
     "STRATA_Q8_V70": "1",
@@ -31,11 +34,18 @@
     "STRATA_D4_V05": "15",
     "STRATA_MOE_V05": "1",
     "STRATA_D6B_V05": "7",
-    "STRATA_GPU_PENALTY_V05": "1"
+    "STRATA_GPU_PENALTY_V05": "1",
+    "STRATA_PF_LONGCTX_V06": "3",
+    "STRATA_MOE_CTA_V06": "1",
+    "STRATA_PF_512K_V06": "1",
+    "STRATA_DHQ4_FINALIZE_FAST": "1",
+    "STRATA_DECODE_BUBBLE_V06": "15",
+    "STRATA_DEC_512K_V06": "3",
+    "STRATA_BF16_GEMV_V06": "3"
   },
   "args": [
     "--kv", "q8_0",
-    "--kv-resident", "131072",
+    "--kv-resident", "262144",
     "--max-context", "524288",
     "--prompt-batch", "2048",
     "--lookup", "3",
@@ -43,7 +53,7 @@
     "--vram-pool",
     "--expert-swaps", "0",
     "--cpu-share", "0",
-    "--draft-vocab-file", "/path/to/qwen4-draft-131072-enzh.bin",
+    "--draft-vocab-file", "/path/to/qwen4-draft-80512-bilingual.bin",
     "--draft-model", "/path/to/qwen4-mtp-1207.gguf"
   ]
 }

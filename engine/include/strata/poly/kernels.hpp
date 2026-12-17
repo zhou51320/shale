@@ -478,6 +478,9 @@ struct Kvq8 {
     const uint16_t* h_scales = nullptr;
     size_t h_rs = 0;
     size_t h_ss = 0;
+    // Shale v0.6 512K Decode: optional VRAM cold-block cache pool (0 B extra VRAM, aliases prefill cold stage)
+    const int8_t* c_codes = nullptr;
+    const uint16_t* c_scales = nullptr;
 };
 
 /// Causal attention for the tokens from position `pos`: token t attends the rows 0 to pos + t, or with `window`
