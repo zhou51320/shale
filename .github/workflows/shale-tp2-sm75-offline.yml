@@ -79,6 +79,7 @@ jobs:
           for path in pathlib.Path(sys.argv[1]).glob('*.json'):
               data = json.loads(path.read_text())
               data['exe'] = './engine/strata-poly'
+              data['cwd'] = '.'
               if isinstance(data.get('vision'), dict):
                   data['vision']['exe'] = './engine/strata-vision'
               path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + '\n')
