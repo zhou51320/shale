@@ -102,8 +102,10 @@ jobs:
           export PYTHONPATH="$out/python-packages:$out/terminal"
           export LD_LIBRARY_PATH="$out/lib:$out/python/lib"
           export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
-          "$out/engine/strata-poly" --help >/dev/null
-          "$out/engine/strata-vision" --version
+          # CUDA binaries are linked to libcuda.so.1, which is supplied by the
+          # target host's NVIDIA driver and is deliberately absent on hosted CI.
+          test -x "$out/engine/strata-poly"
+          test -x "$out/engine/strata-vision"
           (cd "$out/terminal" && "$out/python/bin/python3.12" -m serve.server --help >/dev/null)
           bash -n "$out/tools/download_qwen4_tp2.sh"
 
