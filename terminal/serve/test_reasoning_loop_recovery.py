@@ -2,7 +2,8 @@
 import threading
 import unittest
 from serve.server import (Service, ByteTokenizer, MockEngine, HIGH_EFFORT,
-                          reasoning_repeat_coverage, focused_recovery_prompt)
+                          reasoning_repeat_coverage, focused_recovery_prompt,
+                          planning_loop_metrics, content_loop_metrics, PLANNING_WRAP_UP, LOW_EFFORT)
 
 
 class Tokenizer(ByteTokenizer):
@@ -133,6 +134,162 @@ class ReasoningLoopRecovery(unittest.TestCase):
         self.assertEqual(events[-1][1]['finish'], 'length')
         self.assertLess(events[-1][1]['completion_tokens'], 5000)
         self.assertEqual(events[-1][1]['reasoning_recoveries'], 0)
+
+    def test_planning_loop_metrics_detect_plan_restating_but_not_work(self):
+        loop = ('Let me check the game directory first. Let me look for the launcher. Let me write the command. '
+                'Let me run it. Let me search for logs. Let me do it. Let me write the command. Let me run the search. ') * 6
+        cues, tokens, coverage = planning_loop_metrics(loop)
+        self.assertGreaterEqual(cues, 30)
+        self.assertGreaterEqual(coverage, .55)
+        self.assertIsNone(planning_loop_metrics(self.loop))      # no planning phrases: existing whole-passage check
+        normal = ('The user wants to find the log directory. I should check the installation path first. '
+                  'Let me look at the tool definitions: I can list files and read them. Before that, I should verify '
+                  'whether the directory exists. Let me plan the approach carefully, including permissions. '
+                  'The most reliable step is to list the directory, then search for Player.log. I will avoid guessing '
+                  'paths. Let me continue with the analysis of the code layout. ' * 1)
+        self.assertIsNone(planning_loop_metrics(normal))
+        repeated_code = 'Here is the function: ' + 'function add(a, b) { return a + b; }\n' * 20 + 'Let me test it.'
+        self.assertIsNone(planning_loop_metrics(repeated_code))
+        self.assertIsNone(planning_loop_metrics('Let me do it. '))
+
+    def planning_loop(self):
+        return ('Let me check the game directory first. Let me look for the launcher. Let me write the command. '
+                'Let me run it. Let me search for logs. Let me do it. Let me write the command. Let me run the search. ') * 6
+
+    def content_loop(self):
+        return ('Let me get the data:\n\nOK let me just execute the code:\n\n</官\n\n'
+                'Execute code:\n\n</官\n\nCode:\n\n</官\n\nExecute:\n\n</官\n\nOK:\n\n</官\n\n') * 60
+
+    def content_ids(self):
+        tok = Tokenizer()
+        return tok, tok.encode('<|im_start|>user\nRun this task<|im_end|>\n<|im_start|>assistant\n', parse_special=True)
+
+    def test_content_loop_metrics_detect_plan_restating_answer_but_not_work(self):
+        cues, tokens, coverage = content_loop_metrics(self.content_loop())
+        self.assertGreaterEqual(cues, 6)
+        self.assertGreaterEqual(coverage, .75)
+        self.assertIsNone(content_loop_metrics(self.loop))       # no planning phrases or broken markup
+        normal = ('The user wants to find the log directory. The server reads a JSON config and renders the chat '
+                  'template. I should check the installation path first. Let me explain the request flow: the client '
+                  'sends messages to the API, the engine decodes tokens, and the server streams the answer. '
+                  'We should keep the documentation short and verify each change with the tests. ' * 3)
+        self.assertIsNone(content_loop_metrics(normal))
+        repeated_code = 'Here is the function:\n' + 'def add(a, b):\n    return a + b\n\n' * 40 + 'Let me test it now.'
+        self.assertIsNone(content_loop_metrics(repeated_code))
+        repeated_table = '| name | value |\n| --- | --- |\n' + '| item | 42 |\n' * 80
+        self.assertIsNone(content_loop_metrics(repeated_table))
+        repeated_log = 'INFO server started\nINFO model loaded\nINFO request received\nWARN cache miss\n' * 30
+        self.assertIsNone(content_loop_metrics(repeated_log))
+        broken = ('<tool_call>\nCalling execute now\n</x\n\n') * 60
+        cues, tokens, coverage = content_loop_metrics(broken)
+        self.assertEqual(cues, 0)                                 # unclosed call markup in a repeated tail
+        self.assertGreaterEqual(coverage, .75)
+        self.assertIsNone(content_loop_metrics('Let me do it. '))
+
+    def test_content_loop_stops_the_answer_early_when_enabled(self):
+        """Opt-in "content_loop_recovery": the repeated plan moved into the answer text is stopped as length."""
+        tok, ids = self.content_ids()
+        loop = self.content_loop()
+        engine = RecordingEngine(tok, [loop])
+        service = Service(engine, tok, None)
+        service.answer_room = False
+        service.reasoning_loop_recovery = False
+        service.reasoning_plan_loop_recovery = False
+        service.content_loop_recovery = True
+        events = list(service.run(ids, False, [], 20000, {}, threading.Event()))
+        done = events[-1][1]
+        self.assertEqual(len(engine.calls), 1)
+        self.assertEqual(done['finish'], 'length')
+        self.assertLess(done['completion_tokens'], 2000)
+        content = ''.join(e.text or '' for kind, e in events if kind == 'event' and e.kind == 'content')
+        self.assertLess(len(content), len(loop))
+        self.assertTrue(service.history[-1]['content_plan_loop'])
+
+    def test_content_loop_guard_is_off_by_default_and_leaves_normal_answers_alone(self):
+        tok, ids = self.content_ids()
+        loop = self.content_loop()
+        engine = RecordingEngine(tok, [loop])
+        service = Service(engine, tok, None)
+        service.answer_room = False
+        events = list(service.run(ids, False, [], 20000, {}, threading.Event()))
+        self.assertEqual(events[-1][1]['finish'], 'stop')
+        self.assertEqual(events[-1][1]['completion_tokens'], len(tok.encode(loop)) + 1)
+        self.assertFalse(service.history[-1]['content_plan_loop'])
+        engine = RecordingEngine(tok, ['Here is the final answer.'])
+        service = Service(engine, tok, None)
+        service.answer_room = False
+        service.content_loop_recovery = True
+        events = list(service.run(ids, False, [], 2000, {}, threading.Event()))
+        content = ''.join(e.text or '' for kind, e in events if kind == 'event' and e.kind == 'content')
+        self.assertEqual(content, 'Here is the final answer.')
+        self.assertEqual(events[-1][1]['finish'], 'stop')
+        self.assertFalse(service.history[-1]['content_plan_loop'])
+
+    def test_content_loop_guard_catches_unclosed_tool_markup_without_plan_phrases(self):
+        tok, ids = self.content_ids()
+        broken = ('<tool_call>\nCalling execute now\n</x\n\n') * 80
+        engine = RecordingEngine(tok, [broken])
+        service = Service(engine, tok, None)
+        service.answer_room = False
+        service.content_loop_recovery = True
+        events = list(service.run(ids, False, [], 20000, {}, threading.Event()))
+        self.assertEqual(events[-1][1]['finish'], 'length')
+        self.assertLess(events[-1][1]['completion_tokens'], 2000)
+        self.assertTrue(service.history[-1]['content_plan_loop'])
+
+    def test_planning_loop_wraps_up_even_with_low_effort_system(self):
+        """Opt-in "reasoning_plan_loop_recovery": a short planning loop is closed with action text; unlike
+        focused_recovery_prompt this does not need the xhigh effort sentence in the system message."""
+        tok = Tokenizer()
+        ids = tok.encode('<|im_start|>system\n' + LOW_EFFORT +
+                         '<|im_end|>\n<|im_start|>user\nContinue this unchanged task<|im_end|>\n'
+                         '<|im_start|>assistant\n thinking\n', parse_special=True)
+        loop = self.planning_loop()
+        engine = RecordingEngine(tok, [loop, 'Calling the tool now.'])
+        service = Service(engine, tok, None)
+        service.answer_room = False
+        service.reasoning_loop_recovery = False
+        service.reasoning_plan_loop_recovery = True
+        events = list(service.run(ids, True, [], 2000, {}, threading.Event()))
+        self.assertEqual(len(engine.calls), 2)
+        self.assertEqual(events[-1][1]['finish'], 'stop')
+        content = ''.join(e.text or '' for kind, e in events if kind == 'event' and e.kind == 'content')
+        self.assertEqual(content, 'Calling the tool now.')
+        reasoning = ''.join(e.text or '' for kind, e in events if kind == 'event' and e.kind == 'reasoning')
+        self.assertIn('I have repeated the plan without taking action', reasoning)
+        self.assertTrue(service.history[-1]['reasoning_plan_loop'])
+        extra = tok.encode(PLANNING_WRAP_UP, parse_special=True)
+        first, second = engine.calls[0][0], engine.calls[1][0]
+        self.assertEqual(second[-len(extra):], extra)             # closed by the action wrap-up
+        self.assertEqual(second[:len(first)], first)              # the prompt's prefix is kept
+        self.assertLess(len(second) - len(first) - len(extra), len(tok.encode(loop)))
+        self.assertIn('Reasoning effort is set to low', tok.decode(first))
+
+    def test_planning_loop_guard_is_off_by_default_and_independent_of_passage_recovery(self):
+        loop = self.planning_loop()
+        for plan_on, recover_on, calls in ((False, False, 1), (False, "recover", 1), (True, False, 2)):
+            with self.subTest(plan=plan_on, recover=recover_on):
+                engine = RecordingEngine(self.tok, [loop, 'Answer.'])
+                service = Service(engine, self.tok, None)
+                service.answer_room = False
+                service.reasoning_loop_recovery = recover_on
+                service.reasoning_plan_loop_recovery = plan_on
+                list(service.run(self.ids, True, [], 2000, {}, threading.Event()))
+                self.assertEqual(len(engine.calls), calls)
+
+    def test_qwen4_concise_effort_sentence_is_recovered(self):
+        """Qwen4's template emits `Reasoning effort is set to xhigh.` / `high.` (without Qwen3.8's long sentence)."""
+        for effort in ("xhigh", "high"):
+            with self.subTest(effort=effort):
+                ids = self.tok.encode(
+                    f'<|im_start|>system\nReasoning effort is set to {effort}.\n\n# Tools<|im_end|>\n'
+                    '<|im_start|>user\nSolve<|im_end|>\n<|im_start|>assistant\n<think>\n', parse_special=True)
+                rec = focused_recovery_prompt(self.tok, ids, self.tok.encode('partial thought'))
+                self.assertIsNotNone(rec)
+                decoded = self.tok.decode(rec)
+                self.assertIn('Reasoning effort is set to low.\n\n# Tools', decoded)
+                self.assertNotIn(f'Reasoning effort is set to {effort}.', decoded)
+                self.assertTrue(decoded.endswith('partial thought'))
 
     def test_disabled_is_one_pass(self):
         engine, events = self.run_case(False)

@@ -27,7 +27,8 @@ bool fdec_q8_int8tc_sm75(const float* q, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n,
                          int dim, int n_head, int kv_heads, float scale,
                          float* scratch, size_t scratch_floats, void* stream,
                          bool whole = false, float* ml_out = nullptr, int ring = 0,
-                         void* q8_out = nullptr, const float* gate_qg = nullptr);
+                         void* q8_out = nullptr, const float* gate_qg = nullptr,
+                         int window = 0);
 
 /// QSA Sparse Q8_0 Flash-Decode for rows in {1..16}, dim in {64, 128, 256}, gqa_ratio in {1, 2, 4, 8}.
 /// Reads per-token selected cell list `sel_ids[qi * sel_cap + 0..sel_count[qi]-1]` directly on-device
@@ -42,5 +43,25 @@ bool fdec_qsa_q8_int8tc_sm75(const float* q, Kvq8 kq8, Kvq8 vq8,
                              int ring, void* stream,
                              int64_t pos = 0, const long long* at = nullptr, int hot_margin = 16,
                              void* q8_out = nullptr, const float* gate_qg = nullptr);
+
+/// Shale v0.8 Dense `rk4v4` 4-bit KV Flash-Decode for any n >= 1, dim == 256, gqa_ratio in {1, 2, 4, 8}.
+/// Expects `q` already transformed by `q_fwht256_inplace`. Allows independent K (G64) and V (G32) scale strides.
+bool fdec_rk4v4_int8tc_sm75(const float* q, Kvq8 kq, Kvq8 vq, int64_t pos, int n,
+                            const long long* at, int room, float* out,
+                            int dim, int n_head, int kv_heads, float scale,
+                            float* scratch, size_t scratch_floats, void* stream,
+                            bool whole = false, float* ml_out = nullptr, int ring = 0,
+                            void* q8_out = nullptr, const float* gate_qg = nullptr,
+                            int window = 0);
+
+/// Shale v0.8 QSA Sparse `rk4v4` 4-bit KV Flash-Decode for rows in {1..16}, dim == 256, gqa_ratio in {1, 2, 4, 8}.
+/// Supports hybrid hot-ring (VRAM) + cold-host (UVA) + GPU cold-block cache (`c_codes`/`c_scales`).
+bool fdec_qsa_rk4v4_int8tc_sm75(const float* q, Kvq8 kq, Kvq8 vq,
+                                const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                                float* out, float* scratch, size_t scratch_floats,
+                                int dim, int n_head, int kv_heads, int rows, float scale,
+                                int ring, void* stream,
+                                int64_t pos = 0, const long long* at = nullptr, int hot_margin = 16,
+                                void* q8_out = nullptr, const float* gate_qg = nullptr);
 
 }  // namespace strata::poly

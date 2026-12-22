@@ -2268,7 +2268,14 @@ class OutputParser:
         # answers follow their end tag at once ('say "Paris."</think>Paris', '"yes"</think>"yes"'), so there every
         # end tag ends the reasoning (Qwen4 also emits </think> as a control token).
         self.compact_think = compact_think
-        self.quotes_end = call_format == "function" and not compact_think
+        # 2026-12-14: apply the quoted-`</think>` logic to compact answers too (Qwen4 included).  The fork used to
+        # skip it when compact_think (Qwen4's answers follow the end tag at once, e.g. "Paris."</think>Paris), which
+        # then made EVERY </think> end the reasoning -- including a literal `</think>` the model writes while
+        # reasoning about it, so half the thinking leaked into the answer.  Strata's parser has no such gate and runs
+        # this on Qwen4 every turn; its rules (a quote that closes a sentence is not an opening quote, EMPTY-0229's
+        # closed-fence case, the inline-code case) keep the compact answer's real end a real end.  `call_format`
+        # still gates it: GLM/Gemma/DSML have their own end handling.
+        self.quotes_end = call_format == "function"
         # the reply may still start with think_open.  Asked not to think, Gemma can still open with a thought
         # (an empty one, after a tool's answer): it is read either way
         self.opening = bool(self.think_open) and not opened
@@ -2619,6 +2626,12 @@ class OutputParser:
         head = self.line + self.buf[:i]
         before = self.buf[i - 1] if i else self.line[-1:]
         after = self.buf[i + len(THINK_END):]
+        # EMPTY-0229 (ported from Strata upstream): three or more backticks right before the tag are a code
+        # fence the model closed (a draft block in the thinking, then `</think>` glued to its fence, then the
+        # answer: GSQ-RCO-IQ3_XXS writes "```</think>```python ..." in about a quarter of the turns), not an
+        # inline quote of the tag -- this IS the end of the thinking.
+        if before == "`" and len(head) - len(head.rstrip("`")) >= 3:
+            return False
         if before not in ('"', "'", "`"):
             # #6218: a backtick span the model opened (an odd count in the paragraph so far) that the tag sits inside, written on its own line:
             # "the marker `" + line break + tag + line break + "`" - the backtick after the tag closes the span the tag is quoted in
@@ -2626,6 +2639,18 @@ class OutputParser:
                 if not after.strip():
                     return None
                 return after.lstrip().startswith("`")
+            # INLINE-CODE (new): the tag sits inside an open backtick span (or code fence) the model opened
+            # earlier while explaining the turn format (`...<think>R</think>C...`): a quotation, not the end
+            # of the thinking.  Track the state at the tag, then restore it (the caller tracks the reasoning
+            # again when it emits it).
+            snap = self._snap()
+            self._track(self.buf[:i])
+            inside = bool(self.fence) or (self.ticks + self.line.count("`")) % 2 == 1
+            self._restore(snap)
+            if inside:
+                if not after:
+                    return None
+                return True
             return False
         # #5605: a quote that CLOSES a sentence ("... said "Reply with the number only."" + tag + answer) is not the opening of a quotation the tag
         # is in: a quote right after a non-space character (a full stop, a letter) closes one.  A quote after a space, a bracket, an `=` or at the

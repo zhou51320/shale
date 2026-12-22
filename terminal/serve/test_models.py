@@ -229,22 +229,26 @@ class Switch(unittest.TestCase):
         self.fresh_engines()
         self.configure(self.b, drop_oldest=True, truncate_middle=True, preserve_thinking=True, reasoning_effort="low",
                        reasoning_budget_tokens=512, anthropic_thinking="on_request", tool_call_recovery=True,
-                       repeat_stop_tokens=9, reasoning_loop_recovery="stop", min_free_vram_mib=1000,
+                       repeat_stop_tokens=9, reasoning_loop_recovery="stop", reasoning_plan_loop_recovery=True,
+                       content_loop_recovery=True,
+                       min_free_vram_mib=1000,
                        before_load=["true"], aliases=["b2"], sampling={"temperature": 0.3})
         self.svc.switch_model("beta")
         s = self.svc
         self.assertEqual((s.drop_oldest, s.truncate_middle, s.preserve_thinking, s.config_effort, s.reasoning_budget_tokens,
                           s.anthropic_think_unasked, s.tool_call_recovery, s.repeat_stop_tokens,
-                          s.reasoning_loop_recovery, s.min_free_vram_mib, s.before_load, s.aliases,
-                          s.sampling_defaults),
-                         (True, True, True, "low", 512, False, True, 9, "stop", 1000, ["true"], ["b2"],
+                          s.reasoning_loop_recovery, s.reasoning_plan_loop_recovery, s.content_loop_recovery,
+                          s.min_free_vram_mib, s.before_load,
+                          s.aliases, s.sampling_defaults),
+                         (True, True, True, "low", 512, False, True, 9, "stop", True, True, 1000, ["true"], ["b2"],
                           {"temperature": 0.3}))
         self.svc.switch_model("alpha")                    # alpha's config sets none of them: each one's default again
         self.assertEqual((s.drop_oldest, s.truncate_middle, s.preserve_thinking, s.config_effort, s.reasoning_budget_tokens,
                           s.anthropic_think_unasked, s.tool_call_recovery, s.repeat_stop_tokens,
-                          s.reasoning_loop_recovery, s.min_free_vram_mib, s.before_load, s.aliases,
-                          s.sampling_defaults),
-                         (False, False, False, None, 0, True, False, S.REPEAT_STOP_TOKENS, False, 0, None, [], {}))
+                          s.reasoning_loop_recovery, s.reasoning_plan_loop_recovery, s.content_loop_recovery,
+                          s.min_free_vram_mib, s.before_load,
+                          s.aliases, s.sampling_defaults),
+                         (False, False, False, None, 0, True, False, S.REPEAT_STOP_TOKENS, False, False, False, 0, None, [], {}))
         self.assertEqual(s.reasoning_budget({}), None)
 
     def test_command_line_options_stay_for_every_model(self):
@@ -259,6 +263,8 @@ class Switch(unittest.TestCase):
     def test_a_bad_setting_is_refused_before_the_old_model_stops(self):
         for key, value, words in (("repeat_stop_tokens", -1, "repeat_stop_tokens"),
                                   ("reasoning_effort", "extreme", "reasoning_effort"),
+                                  ("reasoning_plan_loop_recovery", "yes", "reasoning_plan_loop_recovery"),
+                                  ("content_loop_recovery", "yes", "content_loop_recovery"),
                                   ("aliases", 5, "aliases"), ("idle_unload_s", "soon", "idle_unload_s")):
             with self.subTest(key=key):
                 self.configure(self.b, **{key: value})
@@ -650,7 +656,9 @@ class Start(unittest.TestCase):
                 "reasoning_effort": "low", "codex_thread_titles": True, "codex_compaction_cache": True,
                 "aliases": ["a1", "a2"], "anthropic_thinking": "on_request", "tool_call_recovery": True,
                 "warm_start": True, "repeat_stop_tokens": 7, "reasoning_budget_tokens": 512,
-                "reasoning_loop_recovery": True, "idle_unload_s": 60, "min_free_vram_mib": 1000, "before_load": "true",
+                "reasoning_loop_recovery": True, "reasoning_plan_loop_recovery": True,
+                "content_loop_recovery": True,
+                "idle_unload_s": 60, "min_free_vram_mib": 1000, "before_load": "true",
                 "before_load_timeout_s": 5, "before_load_ignore_failure": True, "before_load_strict": True,
                 "memory_debug": True, "gpu": 0, "backend": "cuda", "sampling": {"temperature": 0.7}}
         out, svc = self.start(keys)
@@ -659,7 +667,8 @@ class Start(unittest.TestCase):
             "before_load_strict", "before_load_timeout_s", "codex_compaction_cache", "codex_thread_titles",
             "config_effort", "drop_oldest", "truncate_middle", "fit_max_tokens", "gpu_index", "gpu_indices", "idle_unload_s",
             "memory_debug", "min_free_vram_mib", "preserve_thinking", "reasoning_budget_tokens", "reasoning_close_retry",
-            "reasoning_loop_recovery", "repeat_stop_tokens", "sampling_defaults", "tool_call_recovery", "warm_start")}
+            "reasoning_loop_recovery", "reasoning_plan_loop_recovery", "content_loop_recovery", "repeat_stop_tokens", "sampling_defaults",
+            "tool_call_recovery", "warm_start")}
         self.assertEqual(got, {
             "aliases": ["a1", "a2"], "anthropic_think_unasked": False, "backend": "cuda", "before_load": "true",
             "before_load_ignore_failure": True, "before_load_strict": True, "before_load_timeout_s": 5.0,
@@ -667,10 +676,14 @@ class Start(unittest.TestCase):
             "truncate_middle": True,
             "fit_max_tokens": True, "gpu_index": 0, "gpu_indices": [0], "idle_unload_s": 60.0, "memory_debug": True,
             "min_free_vram_mib": 1000, "preserve_thinking": True, "reasoning_budget_tokens": 512,
-            "reasoning_close_retry": True, "reasoning_loop_recovery": "recover", "repeat_stop_tokens": 7,
-            "sampling_defaults": {"temperature": 0.7}, "tool_call_recovery": True, "warm_start": True})
+            "reasoning_close_retry": True, "reasoning_loop_recovery": "recover", "reasoning_plan_loop_recovery": True,
+            "content_loop_recovery": True,
+            "repeat_stop_tokens": 7, "sampling_defaults": {"temperature": 0.7}, "tool_call_recovery": True,
+            "warm_start": True})
         for line in ("[strata] thinking level: low", "[strata] model aliases: a1, a2",
-                     "[strata] thinking budget: 512 tokens", "[strata] the model unloads after 60.0 s"):
+                     "[strata] thinking budget: 512 tokens", "[strata] planning-loop guard: on",
+                     "[strata] content-loop guard: on",
+                     "[strata] the model unloads after 60.0 s"):
             self.assertIn(line, out)
 
     def test_the_command_line_wins_and_is_kept_for_a_switch(self):

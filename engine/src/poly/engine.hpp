@@ -16,6 +16,10 @@
 
 #include "cpu_experts.hpp"
 #include "strata/kernels/gpu_sample_sm75.hpp"
+// SHALE_V08_TP2_PHASE1B
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+#include "tp2_runtime.hpp"
+#endif
 #include "strata/kernels/lmhead_prune_sm75.hpp"
 #include "strata/poly/kernels.hpp"
 #include "strata/poly/vram_budget.hpp"
@@ -34,6 +38,7 @@
 #include <string>
 #include <thread>
 #include <utility>
+#include <unordered_map>
 #include <vector>
 
 namespace strata {
@@ -59,7 +64,7 @@ struct KvFull : std::runtime_error {
 /// so a model has one or the other rather than a choice between them.  Auto is resolved from model
 /// geometry before allocation on Metal; other backends default to fp16.  q4_0 is 4-bit block_q4_0.  fp8 is Inkling
 /// 2's: E4M3 codes and a float scale a head and row.
-enum class KvFmt { kAuto = -1, kFp16 = 0, kQ8_0 = 1, kInt8 = 2, kInt8K = 3, kQ4_0 = 4, kFp8 = 5 };
+enum class KvFmt { kAuto = -1, kFp16 = 0, kQ8_0 = 1, kInt8 = 2, kInt8K = 3, kQ4_0 = 4, kFp8 = 5, kRk4v4 = 6 };
 
 struct Options {
 #if defined(STRATA_GPU_METAL)
@@ -67,6 +72,7 @@ struct Options {
     bool metal_balanced = true;
 #endif
     std::string model;
+    std::string ple_gguf;         ///< optional external GGUF holding extra tensors (e.g. per_layer_token_embd.weight) mounted zero-copy (--ple-gguf)
     int max_context = 8192;
     int threads = 0;              ///< 0: the CPUs this process may use
     int vram_reserve_mib = -1;    ///< left free after the expert cache is filled; below 0: by the card's size
@@ -164,6 +170,7 @@ struct Options {
     int expert_gpu = -1;          ///< Inkling 2: a second CUDA device (this process's number) for the routed experts
                                   ///< the first card has no room for (--expert-gpu, expert_card.hpp); -1: none
     int expert_gpu_reserve_mib = -1;   ///< VRAM that card keeps free beside them (--expert-gpu-reserve-mib); -1: 512
+    int tp = 1;                   ///< Shale v0.8 tensor parallelism: 1 (default) or 2 (2x NVLink TP=2)
     std::string layer_split;      ///< the layers across the CUDA devices this process sees, in their order: "auto"
                                   ///< (by each card's free VRAM) or the first layer of each later card ("20,30");
                                   ///< empty, or one device: the current card alone
@@ -224,6 +231,7 @@ struct Layer {
                                        ///< 0 no (the architecture routes this layer on the host), -1 not tried
     bool gu_soa = false;               ///< Shale v0.3: cached gate|up slots are in Tile-Local SoA (0 B padding)
     bool d_soa = false;                ///< Shale v0.3: cached down slots are in Tile-Local SoA (0 B padding)
+    std::vector<uint8_t> tp2_down_buf; ///< Shale v0.8 TP=2: column-sliced down_exps staging buffer
     // What a call of a few tokens hands the card, recorded (Engine::run()): by the call's tokens, and the head
     // also by Engine::head_key()
     std::vector<void*> heads;          ///< up to the router
@@ -307,6 +315,10 @@ public:
     /// The real token id of a compact draft-head index (unchanged without a map).
     int32_t draft_real_id(int32_t i) const {
         return draft_ids_.empty() || i < 0 || i >= (int32_t) draft_ids_.size() ? i : draft_ids_[(size_t) i];
+    }
+    /* SHALE_V082_TP2_MAX_SPEED: full 80K draft-head index -> real vocab id for TP=2 Rank-0 T>0 spec_reject */
+    int32_t draft_real_id_full(int32_t i) const {
+        return draft_ids_full_.empty() || i < 0 || i >= (int32_t) draft_ids_full_.size() ? i : draft_ids_full_[(size_t) i];
     }
     int n_embd() const { return n_embd_; }
     int max_context() const { return opt_.max_context; }
@@ -413,6 +425,11 @@ public:
     /// breaker and set_df2_active(false) must only act when this is true; otherwise a pure lookup3 block
     /// guess (no --dflash2) is mistaken for DFlash2 rounds and its block drafting is killed after the window.
     virtual bool has_dflash2() const { return false; }
+    /// True when output_.p is directly row-sliced at runtime as AoS (e.g. DFlash2 head or unsliced draft head),
+    /// in which case output_.p must NOT be repacked to Dual-Plane SoA (whose scale plane offset depends on full n_out).
+    virtual bool output_is_sliced_at_runtime() const {
+        return has_dflash2() || (draft_ && opt_.window > 1 && !draft_head_.p && draft_rows() < n_vocab_);
+    }
     /// The same for the next eval() of one token with its logits, or the next window(): picked(i) is row i's most
     /// likely token, and logits() / logits_of() are not copied to the host (Inkling 2's 201,024 scores are 0.8 MB to
     /// copy and to search a token).  On a layer split the last card picks: it has the logits.
@@ -428,18 +445,44 @@ public:
     const kernels::DraftDistSlot* draft_slots() const {
         return next_ ? next_->draft_slots() : (gpu_sample_.ready ? gpu_sample_.d_draft_slots : nullptr);
     }
+    struct BlockDraftSpec {
+        float   temperature = 0.0f;
+        float   top_p       = 1.0f;
+        float   min_p       = 0.0f;
+        int32_t top_k       = 0;
+        float   u[8]        = {};
+    };
     void set_draft_spec(const kernels::DraftSpecParams& p) {
         if (next_) {
             next_->set_draft_spec(p);
         } else if (gpu_sample_.ready && gpu_sample_.h_draft_spec) {
             *gpu_sample_.h_draft_spec = p;
         }
+        if (tp2_master() && tp_peer_->gpu_sample_.ready && tp_peer_->gpu_sample_.h_draft_spec) {
+            *tp_peer_->gpu_sample_.h_draft_spec = p;
+        }
+    }
+    void set_block_draft_spec(const BlockDraftSpec& p) {
+        if (next_) {
+            next_->set_block_draft_spec(p);
+        } else {
+            block_draft_spec_ = p;
+        }
     }
     void clear_draft_spec() {
         if (next_) {
             next_->clear_draft_spec();
-        } else if (gpu_sample_.ready && gpu_sample_.h_draft_spec) {
-            *gpu_sample_.h_draft_spec = kernels::DraftSpecParams{};
+        } else {
+            if (gpu_sample_.ready && gpu_sample_.h_draft_spec) {
+                *gpu_sample_.h_draft_spec = kernels::DraftSpecParams{};
+            }
+            block_draft_spec_ = BlockDraftSpec{};
+        }
+        if (tp2_master()) {
+            if (tp_peer_->gpu_sample_.ready && tp_peer_->gpu_sample_.h_draft_spec) {
+                *tp_peer_->gpu_sample_.h_draft_spec = kernels::DraftSpecParams{};
+            }
+            tp_peer_->block_draft_spec_ = BlockDraftSpec{};
         }
     }
     void eval_sample(const kernels::GpuSampleParams& params) {
@@ -501,8 +544,8 @@ public:
     // A sequence's state, to leave the sequence and come back to it.  The recurrent layers have a state that
     // every token changes.  Each token also leaves a row in the attention caches, which stays as it was written.
     // On several cards: the first card's part, then the next one's.
-    size_t state_bytes() const { return card_state_bytes() + (next_ ? next_->state_bytes() : 0); }
-    size_t row_bytes() const { return card_row_bytes() + (next_ ? next_->row_bytes() : 0); }
+    size_t state_bytes() const { /* SHALE_V08_TP2_PHASE3_STEP2C */  const size_t _sb_base = card_state_bytes() + (next_ ? next_->state_bytes() : 0); return _sb_base + (tp2_master() ? tp_peer_->card_state_bytes() : 0); }
+    size_t row_bytes() const { /* SHALE_V08_TP2_PHASE3_STEP2C */  const size_t _rb_base = card_row_bytes() + (next_ ? next_->row_bytes() : 0); return _rb_base + (tp2_master() ? tp_peer_->card_row_bytes() : 0); }
     /// The bytes of the mapped files that the cards' expert caches hold, on every card.
     size_t cached_file_bytes() const;
     size_t covering(int pct) const;
@@ -682,6 +725,12 @@ protected:
     virtual void on_before_capture() {}
     virtual void on_end_capture() {}
     virtual void on_graph_launch() {}
+    /// Optional hook called after load() finishes sizing expert caches, RAM expert budgets, cold LUTs and mirrors.
+    virtual void on_loaded() {}
+    /// Available physical host RAM in bytes (cgroup-aware on Linux; 0 if unavailable).
+    size_t host_ram_available() const;
+    /// Estimated bytes of cold routed experts still to be faulted into RAM after load() (summed across split cards).
+    size_t pending_cold_expert_ram_bytes() const;
     /// A layer from its input to its router's copy (a layer without routed experts: to its end).
     virtual void layer_head(Layer& L, int il, int n) = 0;
     /// The routed experts' sum (fo_) into the layer's output.
@@ -886,8 +935,10 @@ protected:
     /// Whether layer il is this engine's: one of [lo_, hi_), or the draft block on the card that ends the model.
     bool runs(int il) const { return il >= lo_ && (il < hi_ || hi_ == n_layer_); }
     size_t card_state_bytes() const { return state_n_ * sizeof(float) + extra_bytes(); }
+public:
     /// Every expert of this engine's layers is in its cache.
     bool all_cached() const { return cached_ == n_moe_ * n_expert_; }
+protected:
     /// Whether card-side MoE routing/execution buffers (d_slots_, no --expert-gpu) are allocated.
     bool card_slots_ready() const {
 #if !defined(STRATA_GPU_METAL)
@@ -953,16 +1004,32 @@ protected:
     void lin_xn_prompt(const Dev& w, float* y, int n);
     void clear_xh_f16() { xh_f16_x_ = nullptr; xh_f16_n_ = 0; xh_f16_k_ = 0; xh_f16_off_ = 0; }
     void clear_mq_i8m() { mq_i8m_x_ = nullptr; mq_i8m_n_ = 0; mq_i8m_k_ = 0; clear_xh_f16(); }
-    /// Top-aligned FP16 activation cache inside existing wf_ (64 MiB): w_f16 sits at [0, w_bytes), x_f16 at [total - x_aligned, total).
+    /// Returns the largest contiguous prompt-time FP16TC scratch workspace (reuses idle 64 MiB dx_ outside moe_rows(),
+    /// falling back to wf_ when dx_ is unavailable or smaller; 0 B extra VRAM).
+    void* fp16tc_base(size_t* out_bytes = nullptr) const {
+        const size_t wf_bytes = (wf_ && bf16_max_ > 0) ? (bf16_max_ * sizeof(float)) : 0u;
+        if (dx_ && !prompt_lent_ && dx_bytes_ > wf_bytes) {
+            if (out_bytes) *out_bytes = dx_bytes_;
+            return dx_;
+        }
+        if (wf_bytes > 0) {
+            if (out_bytes) *out_bytes = wf_bytes;
+            return wf_;
+        }
+        if (out_bytes) *out_bytes = 0;
+        return nullptr;
+    }
+    /// Top-aligned FP16 activation cache inside fp16tc_base(): w_f16 sits at [0, w_bytes), x_f16 at [total - x_aligned, total).
     void* xh_f16_buf(size_t need_bytes, size_t w_bytes = 0, size_t* out_off = nullptr) const {
-        if (!wf_ || bf16_max_ == 0 || need_bytes == 0) return nullptr;
-        const size_t total     = bf16_max_ * sizeof(float);
+        size_t total = 0;
+        void* const base = fp16tc_base(&total);
+        if (!base || total == 0 || need_bytes == 0) return nullptr;
         const size_t x_aligned = (need_bytes + 255u) & ~size_t(255);
         const size_t w_aligned = (w_bytes + 255u) & ~size_t(255);
         if (w_aligned + x_aligned > total) return nullptr;
         const size_t off = total - x_aligned;
         if (out_off) *out_off = off;
-        return static_cast<uint8_t*>(static_cast<void*>(wf_)) + off;
+        return static_cast<uint8_t*>(base) + off;
     }
     bool can_fp16tc_prompt(const Dev& w, int n) const;
     bool try_lin_fp16tc(const Dev& w, const float* x, float* y, int n, bool y_is_f16 = false);
@@ -1195,6 +1262,71 @@ protected:
     int end_ = -1;                        ///< what open() asked for hi_; -1: the model's end
     bool split_ = false;                  ///< one of several engines: a call sets its card first
     std::unique_ptr<Engine> next_;
+    // Shale v0.8 TP=2 state (inactive when tp_size_ == 1)
+    int tp_size_ = 1;
+    int tp_rank_ = 0;
+    int full_n_ff_exp_ = 0;
+    int full_n_ff_shexp_ = 0;
+    int full_n_vocab_ = 0;
+    int tp_vocab_lo_ = 0;
+    int tp_vocab_n_ = 0;
+    std::unique_ptr<Engine> tp_peer_;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    std::shared_ptr<shale::tp2::Tp2Runtime> tp_rt_;
+    std::shared_ptr<shale::tp2::DualSpinCoordinator> tp_coord_;
+#endif
+    uint32_t tp_pf_seq_ = 0;
+    // SHALE_V08_TP2_PHASE2F_STEP1
+    bool tp_in_dispatch_ = false;
+    // SHALE_V08_TP2_PHASE2F_STEP2
+    bool want_fo_f16_ = false;
+    bool fo_is_f16_ = false;
+    // SHALE_V08_TP2_PHASE2G_STEP1
+    bool tp_draft_head_split_ = false;
+    float* h_mtp_lse_ = nullptr;
+    float* d_mtp_lse_ = nullptr;
+    // SHALE_V08_TP2_PHASE2G_STEP3
+    std::unordered_map<const void*, void*> tp2_f16w_cache_;
+    size_t tp2_f16w_bytes_ = 0;
+    uint8_t* tp2_f16w_arena_ = nullptr;
+    size_t tp2_f16w_arena_cap_ = 0;
+    size_t tp2_f16w_arena_off_ = 0;
+    bool tp2_f16w_arena_tried_ = false;
+    bool hc_half_active_ = false;
+    uint32_t ao_rs_pushed_seq_ = 0;
+    uint32_t fo_rs_pushed_seq_ = 0;
+    // SHALE_V08_TP2_PHASE2G_STEP4
+    bool sh_own_done_ = false;
+    void* sh_ag_f16_ = nullptr;
+    // SHALE_V08_TP2_PHASE2H
+    bool gdn_wqkv_own_done_ = false;
+    bool qsa_wq_own_done_ = false;
+    void* gdn_ag_f16_ = nullptr;
+    void* tp2_alloc_f16w_slot(const void* key, size_t bytes, bool& existed);
+    void* tp2_get_cached_f16w(const Dev& w);
+    bool try_lin_fp16tc_f16x(const Dev& w, const void* x_f16, void* y_f16, int n);
+    bool try_lin_fp16tc_f16x_f32out(const Dev& w, const void* x_f16, float* y_f32, int n);
+    bool try_lin_fp16tc_split_rs(const Dev& w, const float* x, float* y, int n);
+    static int tp2_async_nvlink_mode();
+    bool tp2() const { return tp_size_ == 2; }
+    bool tp2_master() const { return tp_size_ == 2 && tp_rank_ == 0 && tp_peer_ != nullptr; }
+    Dev upload_rows_sliced(const TensorInfo* t, const std::string& name, int64_t n_in, int64_t full_out,
+                           const std::vector<std::pair<int64_t, int64_t>>& ranges, Want want);
+    Dev upload_cols_sliced(const TensorInfo* t, const std::string& name, int64_t full_in, int64_t n_out,
+                           const std::vector<std::pair<int64_t, int64_t>>& ranges, Want want);
+    // SHALE_V08_TP2_PHASE2A
+    void tp2_allreduce(void* buf, int n_rows, int cols, bool is_f16, uint32_t dec_call_id);
+    void tp2_allreduce_moe_persistent(float* fo, const float* sg, const void* d_buf, int n_embd, int n_rows,
+                                      bool det_int32, uint32_t dec_call_id);
+    void tp2_allreduce_moe_combine(float* fo, const float* sg, const float* d_buf, const float* d_wts,
+                                   const float* d_scale, const int32_t* d_ids, int n_embd, int n_used,
+                                   int n_rows, uint32_t dec_call_id);
+    void tp2_prefill_rs_half(void* buf, int n_rows, int cols, bool is_f16, int split0 = -1);
+    // SHALE_V08_TP2_PHASE2B_P2
+    // SHALE_V08_TP2_PHASE2C
+    void tp2_prefill_ag_half_f32(float* buf, int n_rows, int cols, void* out_f16 = nullptr, bool skip_f32_out = false, int split0 = -1);
+    void tp2_prefill_ag_raw_f32(float* buf, int n_rows, int cols);
+    void tp2_prefill_bcast_last_r(float* buf, int n_rows, int cols);
     int64_t read_draft_calls_ = 0;               ///< read_draft_calls_for_test()
     const float* pass_ = nullptr;
     int64_t pass_at_ = 0;
@@ -1405,7 +1537,8 @@ protected:
     int dense_soa_repacked_ = 0;
     int q8_dense_soa_repacked_ = 0;
     Dev draft_head_;                 ///< --draft-vocab-file: output_'s selected rows, gathered once (empty: use output_)
-    std::vector<int32_t> draft_ids_;  ///< compact draft-head row -> real token id
+    std::vector<int32_t> draft_ids_;       ///< compact draft-head row -> real token id
+    std::vector<int32_t> draft_ids_full_;  ///< TP=2 Rank-0 full 80K draft-head row -> real token id (T>0 spec)
     int32_t* draft_ids_dev_ = nullptr;///< the same ids on the card, only for gather_rows() at load
     void build_draft_vocab_head();    ///< load: read --draft-vocab-file and gather the rows
     bool draft_ = false;
@@ -1510,7 +1643,7 @@ protected:
     bool draft_rows_graphed(int first, int n);
     float* hn_ = nullptr;
     Likeliest* h_guess_ = nullptr;   ///< a guess and its probability, pinned
-    int32_t win_tok_[8] = {};           ///< the window's tokens, for keep()
+    /* SHALE_V08_TP2_PHASE4B_W16 */ int32_t win_tok_[16] = {};           ///< the window's tokens, for keep()
     int64_t ahead_pos_ = -1;            ///< draft() has left the block's row of this position as its token leaves it,
     int32_t ahead_tok_ = 0;             ///< which is this one
     float* snap_ = nullptr;      ///< window(): the recurrent state after tokens of it (snap_tokens()), rec_n_ apart
@@ -1553,6 +1686,8 @@ protected:
     size_t h_mark_bytes_ = 0;         ///< the size of each of them
     size_t marks_wanted_ = 0;         ///< the most checkpoints after the first that a read has had
     bool in_read_ = false;            ///< true while Engine::read() / read_groups() holds staged mark pointers
+    int64_t read_end_ = -1;           ///< end position of current Engine::read() call (-1 outside read())
+    BlockDraftSpec block_draft_spec_{};
     bool host_pages_dropped_ = false; ///< latch preventing repeated drop_pages() spam when kept_ is empty
     uint64_t host_min_free_bytes_ = uint64_t(2560) << 20;   ///< target free host RAM headroom for F2 shrink / mark_buffers
     void state_out(const uint8_t* from, uint8_t* to);
@@ -1579,6 +1714,7 @@ protected:
     // A prompt batch's MoE (moe_rows).  A row is a token and one of the experts it routes to.
     std::unique_ptr<Mmq> mmq_;   ///< null when the card has no MMQ tile for the experts' types
     float *gu_ = nullptr, *hx_ = nullptr, *dx_ = nullptr;   ///< the rows' gate|up, hidden and down values
+    size_t dx_bytes_ = 0;                                   ///< byte capacity of dx_ (also idle FP16TC scratch outside moe_rows())
     float* hf_ = nullptr;   ///< the power of two a row was divided by for its half sums (guard_half_sums())
     void *mq_ = nullptr, *mq2_ = nullptr;                   ///< the rows quantized for the two products
     void* mqu_ = nullptr;   ///< the rows quantized for up's product, in a layer whose up is not gate's type

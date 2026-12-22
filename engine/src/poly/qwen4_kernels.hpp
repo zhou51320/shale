@@ -46,12 +46,12 @@ void q4_gr_silu_quant(float* lo, void* lo_xq, int hc_lr, int hc, int rows, void*
 bool q4_gr_up_gate_mean_i8m_sm75_supported();
 
 /// M11: Fused optional residual write + per-stream RMSNorm writing FP16 xn_f16 [rows, 4, 2048] directly (half DRAM
-/// write, zero i8m quant) + L1-resident 4-row inject dot product partials [rows, 4, 4] from Q8_0 dual-plane SoA.
+/// write, zero i8m quant) + L1-resident 4-row inject dot product partials [rows, 4, 4] from Q8_0 SoA or BF16.
 void q4_gr_norm_f16_inj4(float* r, const float* block_out, const float* prev_inject,
                          const float* w_norm, void* xn_f16,
                          const void* w_down_inject_q8_soa, int total_n_out, int hc_lr,
                          float* inj_part, int n_embd, int hc, int rows, float eps, void* stream,
-                         bool block_out_is_f16 = false);
+                         bool block_out_is_f16 = false, bool w_is_bf16 = false);
 
 /// M11: Coalesced FP16 dequantization of rows [row_start, row_start + n_rows) from a Q8_0 Dual-Plane SoA matrix.
 void q4_q8_soa_dequant_rows_f16(const void* w_soa, int n_in, int total_n_out, int row_start, int n_rows,
@@ -59,6 +59,10 @@ void q4_q8_soa_dequant_rows_f16(const void* w_soa, int n_in, int total_n_out, in
 
 /// M11: SiLU(lo / hc) -> planar i8m (no FP32 write-back) + deterministic 4-stream reduction of inj_part -> inject.
 void q4_gr_silu_i8m_inj4(const float* lo, const float* inj_part, void* lo_i8m, float* inject,
+                         int hc_lr, int hc, int rows, void* stream);
+
+/// Shale v0.7 Phase 4 Opt2: SiLU(lo / hc) -> FP16 lo_f16 + deterministic 4-stream reduction of inj_part -> inject.
+void q4_gr_silu_f16_inj4(const float* lo, const float* inj_part, void* lo_f16, float* inject,
                          int hc_lr, int hc, int rows, void* stream);
 
 /// Turing sm_75+ fused prompt-path GR up (Q8_0 dual-plane SOA=2, K=256) + gated stream mean (hc=4) + optional 0-ULP
@@ -76,7 +80,8 @@ bool q4_gr_up_gate_mean_i8m_sm75(const void* w_up, const void* lo_i8m, const voi
 /// When mixed_i8m != nullptr (requires mixed_xq == nullptr, n_embd == 2048, hc == 4), fuses 0-ULP i8m quantization.
 void q4_gr_gate_mean_quant(const float* xn, const float* gate, float* mixed, void* mixed_xq,
                            int n_embd, int hc, int rows, void* stream, void* mixed_i8m = nullptr,
-                           bool vec4_sm75 = false);
+                           bool vec4_sm75 = false, bool xn_is_f16 = false,
+                           void* mixed_f16 = nullptr, bool write_f32 = true, bool gate_is_f16 = false);
 
 // ---- 2. PLE N-gram Engram (blk.1) ----
 
@@ -148,7 +153,8 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
                    float* out, float* part_buf, size_t part_floats,
                    int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
                    int64_t pos = 0, const long long* at = nullptr, int hot_margin = 16,
-                   void* q8_out = nullptr, const float* gate_qg = nullptr, bool* q8_fused_done = nullptr);
+                   void* q8_out = nullptr, const float* gate_qg = nullptr, bool* q8_fused_done = nullptr,
+                   bool is_rk4v4 = false);
 /// P3 QSA-PA: q8_0 -> per-kvh contiguous FP16 pool dequant (cells [0,ncells)) and steps scatter.
 void q4_qsa_pa_dequant(const int8_t* codes, const uint16_t* scales, uint16_t* pool, int n_kv, int dim, int ncells, void* stream);
 void q4_qsa_pa_steps(const int32_t* counts, int32_t* steps, int n, void* stream);
@@ -312,9 +318,11 @@ void q4_mul_sigmoid_i8m(float* att, const float* qg, void* out_i8m, int head_dim
 void q4_mul_sigmoid_f16(float* att, const float* qg, void* out_f16, int head_dim, int n_head, int rows,
                         bool write_att, void* stream);
 
-/// Shale v0.6 512K long-context prefill control mask (env STRATA_PF_512K_V06, default 1 on CUDA, 0 = off).
+/// Shale v0.6 / v0.7 512K-1M long-context prefill & decode control mask (env STRATA_PF_512K_V06, default 15 on CUDA, 0 = off).
 /// bit0(1): 2048-batch QSA full-wave launch + coalesced cold-block UVA dedup/staging into shared VRAM pool.
-/// bit1(2): opt-in FP16 B.idx_pool storage (saves 352 MiB VRAM & halves score bandwidth; 0-ULP on FP16-TC prefill).
+/// bit1(2): FP16 B.idx_pool storage (256 B/block; active when bit2=0).
+/// bit2(4): Split-Plane INT8 B.idx_pool storage (128 B int8 + 2 B fp16 scale = 130 B/block; saves 315 MiB vs FP16 @ 1M).
+/// bit3(8): Non-negative FP16 score_ (uint16_t; doubles 1M q_chunk 64->128 for T_MULT=4 & halves score bandwidth).
 int q4_pf_512k_v06_mask();
 
 /// Shale v0.6 512K bit1: FP16 variants of QSA indexer pool store & score (0-ULP on sm_75 FP16-TC prefill).
@@ -334,6 +342,53 @@ void q4_qsa_score_f16(const float* idx_q, const uint16_t* idx_pool_f16, float* s
                       int max_blocks, int idx_heads, int idx_dim, int idx_block,
                       int64_t pos, int rows, void* stream, const long long* at = nullptr);
 
+/// Wave C1 bit2(4): Split-Plane INT8 QSA indexer pool store & score (128 B int8 + 2 B fp16 scale per block).
+struct Q4IdxSeqsI8 {
+    static constexpr int kMax = Q4IdxSeqs::kMax;
+    float* raw_ring[kMax] = {};
+    int8_t* pool_q[kMax] = {};
+    uint16_t* pool_s[kMax] = {};
+};
+void q4_idx_store_pool_i8(const float* idx_kraw, const float* w_k_norm, float* idx_raw_ring,
+                          int8_t* idx_pool_q, uint16_t* idx_pool_s,
+                          int idx_dim, int idx_block, int n_rot, float theta_scale, int sections,
+                          int64_t pos, int64_t turn0, int rows, float eps, void* stream,
+                          const long long* at = nullptr, const int32_t* block_axes = nullptr);
+void q4_idx_store_pool_seqs_i8(const float* idx_kraw, const float* w_k_norm, const Q4IdxSeqsI8& seqs,
+                               const long long* at, int idx_dim, int idx_block, int n_rot, float theta_scale,
+                               int sections, int rows, float eps, void* stream);
+void q4_qsa_score_i8(const float* idx_q, const int8_t* idx_pool_q, const uint16_t* idx_pool_s,
+                     float* score, int score_stride,
+                     int max_blocks, int idx_heads, int idx_dim, int idx_block,
+                     int64_t pos, int rows, void* stream, const long long* at = nullptr);
+void q4_idx_quant_q_i8(const float* idx_q, int8_t* q_i8, float* q_scale,
+                       int idx_heads, int idx_dim, int rows, void* stream);
+void q4_qsa_score_i8_preq(const int8_t* q_i8, const float* q_scale,
+                          const int8_t* idx_pool_q, const uint16_t* idx_pool_s,
+                          float* score, int score_stride,
+                          int max_blocks, int idx_heads, int idx_dim, int idx_block,
+                          int64_t pos, int rows, void* stream, const long long* at = nullptr);
+void q4_qsa_score_i8_preq_f16out(const int8_t* q_i8, const float* q_scale,
+                                 const int8_t* idx_pool_q, const uint16_t* idx_pool_s,
+                                 uint16_t* score, int score_stride,
+                                 int max_blocks, int idx_heads, int idx_dim, int idx_block,
+                                 int64_t pos, int rows, void* stream, const long long* at = nullptr);
+
+/// Wave C1 bit3(8): Non-negative FP16 score_ output variants (0x0000..0x7BFF valid, 0xFFFF masked) + 16-bit exact Top-K.
+void q4_qsa_score_f16out(const float* idx_q, const float* idx_pool, uint16_t* score, int score_stride,
+                         int max_blocks, int idx_heads, int idx_dim, int idx_block,
+                         int64_t pos, int rows, void* stream, const long long* at = nullptr);
+void q4_qsa_score_f16_f16out(const float* idx_q, const uint16_t* idx_pool_f16, uint16_t* score, int score_stride,
+                             int max_blocks, int idx_heads, int idx_dim, int idx_block,
+                             int64_t pos, int rows, void* stream, const long long* at = nullptr);
+void q4_qsa_score_i8_f16out(const float* idx_q, const int8_t* idx_pool_q, const uint16_t* idx_pool_s,
+                            uint16_t* score, int score_stride,
+                            int max_blocks, int idx_heads, int idx_dim, int idx_block,
+                            int64_t pos, int rows, void* stream, const long long* at = nullptr);
+void q4_qsa_topk_f16(const uint16_t* score, int score_stride, int32_t* sel_ids, int sel_cap, int32_t* sel_count,
+                     int top_blocks, int idx_block, int64_t pos, int rows, void* stream,
+                     const long long* at = nullptr, void* ws = nullptr);
+
 /// Shale v0.6 512K: Mark active cold blocks [0, hot_lo) across `rows` tokens, compute exclusive block prefix sum
 /// into `blk_map`, compact unique block indices into `blk_list[0..min(U, cap_blocks))`, and write total U to `*d_total_u`.
 void q4_qsa_cold_dedup(const int32_t* sel_ids, const int32_t* sel_count, int sel_cap, int rows,
@@ -341,22 +396,29 @@ void q4_qsa_cold_dedup(const int32_t* sel_ids, const int32_t* sel_count, int sel
                        int32_t* blk_map, int32_t* blk_list, int cap_blocks,
                        int32_t* cta_sums, int32_t* d_total_u, void* stream);
 
-/// Shale v0.6 512K: Coalesced PCIe burst gather of `n_blocks` unique cold Q8_0 KV blocks into shared VRAM stage
+/// Shale v0.6 512K: Coalesced PCIe burst gather of `n_blocks` unique cold Q8_0 / rk4v4 KV blocks into shared VRAM stage
 /// and strictly order-preserving in-place remap of cold cell IDs (< hot_lo) in `sel_ids`.
+/// When `v_kv_stride` / `v_sc_stride` are 0, V reuses `kv_stride` / `sc_stride` (Q8_0); pass independent strides for rk4v4.
 void q4_qsa_cold_gather_remap(int32_t* sel_ids, const int32_t* sel_count, int sel_cap, int rows,
                               int hot_lo, int idx_block,
                               const int32_t* blk_map, const int32_t* blk_list, int n_blocks,
                               const int8_t* h_kc, const uint16_t* h_ks, const int8_t* h_vc, const uint16_t* h_vs,
                               int8_t* dst_kc, uint16_t* dst_ks, int8_t* dst_vc, uint16_t* dst_vs,
-                              int kv_stride, int sc_stride, void* stream);
+                              int kv_stride, int sc_stride, void* stream,
+                              int v_kv_stride = 0, int v_sc_stride = 0);
 
 /// Shale v0.6 512K long-context decode control mask (env STRATA_DEC_512K_V06, default 3 on CUDA, 0 = off).
 /// bit0(1): 0-extra-VRAM per-layer GPU cross-step cold-block cache (CUDA-Graph safe, 0-ULP).
 /// bit1(2): 15-bit focused-range QSA Top-K p12 binning + vectorized fallback (eliminates 512K cand_cnt overflow).
 int q4_dec_512k_v06_mask();
 
+/// Shale v0.6 512K Decode: Returns maximum ways supported by q4_qsa_dec_cache_lookup_kernel on the active device
+/// (16 on sm_75+ with 64 KiB dynamic SMEM, 8 fallback). Configures dynamic SMEM attribute outside graph capture.
+int q4_qsa_dec_cache_max_ways();
+
 /// Shale v0.6 512K Decode: GPU-resident set-associative cold-block lookup, miss fill (coalesced PCIe burst),
 /// and in-place 0x40000000-flagged remap of `sel_ids`. Fixed-grid, zero CPU sync, 100% CUDA Graph capturable.
+/// When `v_kv_stride` / `v_sc_stride` are 0, V reuses `kv_stride` / `sc_stride` (Q8_0); pass independent strides for rk4v4.
 void q4_qsa_dec_cache_lookup_fill(int32_t* sel_ids, const int32_t* sel_count, int sel_cap, int rows,
                                   int top_blocks, int idx_block,
                                   int64_t pos, const long long* at, int hot_margin, int ring,
@@ -364,7 +426,8 @@ void q4_qsa_dec_cache_lookup_fill(int32_t* sel_ids, const int32_t* sel_count, in
                                   int32_t* miss_blk, int32_t* miss_slot, int miss_cap, int32_t* d_n_miss,
                                   const int8_t* h_kc, const uint16_t* h_ks, const int8_t* h_vc, const uint16_t* h_vs,
                                   int8_t* dst_kc, uint16_t* dst_ks, int8_t* dst_vc, uint16_t* dst_vs,
-                                  int kv_stride, int sc_stride, void* stream);
+                                  int kv_stride, int sc_stride, void* stream,
+                                  int v_kv_stride = 0, int v_sc_stride = 0);
 #endif
 
 }  // namespace strata::poly

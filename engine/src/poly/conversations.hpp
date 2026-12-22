@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -49,8 +50,14 @@ struct CacheOptions {
 template<class E>
 class Conversations {
 public:
+    // SHALE_V08_TP2_PHASE2G_STEP2: allow STRATA_CKPT_EVERY to align checkpoint stride with --prompt-batch 4096
     Conversations(E& engine, CacheOptions o)
-        : e_(engine), o_(std::move(o)), slots_((size_t) std::max(o_.park_slots, 0) + 1) {}
+        : e_(engine), o_(std::move(o)), slots_((size_t) std::max(o_.park_slots, 0) + 1) {
+        if (const char* ev = std::getenv("STRATA_CKPT_EVERY"); ev != nullptr && ev[0] != '\0') {
+            const int64_t v = std::atoll(ev);
+            if (v >= 0) o_.every = v;
+        }
+    }
 
     /// The tokens the engine has read.
     std::vector<int32_t> seq() const {
@@ -185,6 +192,25 @@ public:
             if (stays(m)) marks.push_back(m);
         s.marks = std::move(marks);
         due_.clear();
+    }
+
+    /// Takes a checkpoint at the end of the current conversation (`len(cur())`), if checkpoints are enabled and
+    /// at least `min_gap` tokens (default: `o_.every`) have been read since the last checkpoint.
+    /// Call only when the engine's recurrent state is committed at `len(cur())`.
+    bool checkpoint_tail(int64_t min_gap = 0) {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        if (o_.checkpoints < 1) return false;
+        const Slot& s = cur();
+        const int64_t pos = len(s);
+        if (pos < 1) return false;
+        const int64_t last_pos = s.marks.empty() ? 0 : s.marks.back().pos;
+        const int64_t gap = min_gap > 0 ? min_gap : o_.every;
+        if (gap < 1 || pos <= last_pos || pos - last_pos < gap) return false;
+        if (const BlobPtr b = mark(pos)) {
+            e_.save_state(b->data());
+            return true;
+        }
+        return false;
     }
 
     /// A read was given up part way: what it left in the engine is not the conversation's, and the checkpoints

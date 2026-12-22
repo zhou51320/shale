@@ -190,6 +190,87 @@ int main() {
         check(fast_rate >= fast_full * 0.99 && fast_rate > 205.0,
               "D-cut matches or beats full-block on fast full-VRAM GPU", fast_rate / fast_full);
     }
+    // Fixed-cost deterministic mode (STRATA_GUESS_FIXED=1 / T=0 auto-fixed):
+    // wall-clock stalls (20x-50x jitter) and CUDA Graph capture rounds (recorded=true/false) must NOT change
+    // any sequential or D-cut window size decision.
+    {
+        auto run_fixed_seq = [&](double slow_mult, bool flip_recorded) {
+            Guesses g;
+            g.set_fixed(true);
+            DraftPolicy pol{8};
+            pol.set_fixed_costs(nullptr, 0);
+            std::mt19937 rng{991122};
+            std::uniform_real_distribution<double> u(0.0, 1.0);
+            std::vector<int> trace;
+            for (int r = 0; r < 200; ++r) {
+                const bool ask = g.begin(true, pol, false);
+                trace.push_back(ask ? 1 : 0);
+                int n_d = 0;
+                float dp[7] = {};
+                bool ok_arr[7] = {};
+                if (ask) {
+                    for (; n_d < 7 && g.wants(n_d); ++n_d) {
+                        const double p = 0.45 + 0.54 * u(rng);
+                        dp[n_d] = (float) p;
+                        ok_arr[n_d] = u(rng) < p;
+                        const double ask_ms = (r % 7 == 0 ? 40.0 * slow_mult : 0.4 * slow_mult);
+                        if (!g.takes(n_d, p, ask_ms)) break;
+                    }
+                    if (n_d > 0) g.record_seq(dp, n_d);
+                }
+                const int t_win = 1 + n_d;
+                trace.push_back(t_win);
+                int ok = 0;
+                while (ok < n_d && ok_arr[ok]) ++ok;
+                const bool rec = flip_recorded ? (r < 12 || r % 11 == 0) : false;
+                const double ms = (r % 5 == 0 ? 80.0 * slow_mult : 4.5 * slow_mult) * (1.0 + 0.2 * n_d);
+                g.observe_block(n_d, ok);
+                pol.observe(false, t_win, ok, 0, g.end(t_win, 1 + ok, ms, rec, false));
+            }
+            return trace;
+        };
+        const auto tr_a = run_fixed_seq(1.0, false);
+        const auto tr_b = run_fixed_seq(25.0, true);
+        check(tr_a == tr_b, "fixed sequential Guesses is 100% invariant to wall-clock jitter and graph recording",
+              (double) (tr_a == tr_b));
+        int multi = 0;
+        for (size_t i = 1; i < tr_a.size(); i += 2) multi += tr_a[i] > 1;
+        check(multi > 150, "fixed sequential Guesses still chooses multi-token speculative windows", (double) multi);
+
+        auto run_fixed_dcut = [&](double slow_mult, bool flip_recorded) {
+            Guesses g;
+            g.set_fixed(true);
+            DraftPolicy pol{8};
+            pol.set_fixed_costs(nullptr, 0);
+            std::mt19937 rng{773311};
+            std::uniform_real_distribution<double> u(0.0, 1.0);
+            std::vector<int> trace;
+            for (int r = 0; r < 200; ++r) {
+                const bool ask = g.begin(true, pol, true);
+                check(g.has_ask_ms(), "fixed mode has_ask_ms() is true from round 1", 1.0);
+                float rep_p[7];
+                for (int i = 0; i < 7; ++i) rep_p[i] = (float) (0.94 - 0.08 * i + 0.04 * (u(rng) - 0.5));
+                const double ask_ms = (r % 3 == 0 ? 50.0 * slow_mult : 1.2 * slow_mult);
+                const int k = ask ? g.choose_block(rep_p, 7, ask_ms) : 0;
+                trace.push_back(k);
+                int ok = 0;
+                while (ok < k && u(rng) < rep_p[ok] * 0.9) ++ok;
+                const bool rec = flip_recorded ? (r < 8 || r % 9 == 0) : false;
+                const double ms = (r % 4 == 0 ? 120.0 * slow_mult : 9.0 * slow_mult);
+                g.observe_block(k, ok);
+                pol.observe(false, 1 + k, ok, 0, g.end(1 + k, 1 + ok, ms, rec, true));
+            }
+            return trace;
+        };
+        const auto dc_a = run_fixed_dcut(1.0, false);
+        const auto dc_b = run_fixed_dcut(30.0, true);
+        check(dc_a == dc_b, "fixed D-cut Guesses is 100% invariant to wall-clock jitter and graph recording",
+              (double) (dc_a == dc_b));
+        int dc_multi = 0;
+        for (int k : dc_a) dc_multi += k >= 2;
+        check(dc_multi > 150, "fixed D-cut Guesses still selects deep speculative windows", (double) dc_multi);
+    }
+
     std::printf("guesses_test: %d checks passed\n", checks);
     return 0;
 }

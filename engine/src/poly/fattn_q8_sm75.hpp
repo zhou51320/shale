@@ -41,4 +41,19 @@ bool fattn_q8_qsa_sm75(const float* q, Kvq8 kq8, Kvq8 vq8,
                        int64_t pos = 0, const long long* at = nullptr, int hot_margin = 16,
                        float* scratch_buf = nullptr, size_t scratch_floats = 0);
 
+/// Shale v0.8 Dense `rk4v4` 4-bit KV FlashAttention for dim == 256, gqa_ratio in {1, 2, 4, 8}.
+/// Expects `q` already transformed by `q_fwht256_inplace`. Allows independent K (G64) and V (G32) scale strides.
+bool fattn_rk4v4_dense_sm75(const float* q, Kvq8 kq, Kvq8 vq, int64_t pos, int n,
+                            float* out, int dim, int n_head, int kv_heads, float scale,
+                            void* stream, bool whole = false, float* ml_out = nullptr, int ring = 0);
+
+/// Shale v0.8 QSA Sparse `rk4v4` 4-bit KV FlashAttention for rows > 16, dim == 256, gqa_ratio in {1..8}.
+/// Supports block-union (M14 dual-KV SMEM + general union) and fallback sparse QSA with hybrid UVA.
+bool fattn_rk4v4_qsa_sm75(const float* q, Kvq8 kq, Kvq8 vq,
+                          const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                          float* out, int dim, int n_head, int kv_heads, int rows, float scale,
+                          int ring, void* stream,
+                          int64_t pos = 0, const long long* at = nullptr, int hot_margin = 16,
+                          float* scratch_buf = nullptr, size_t scratch_floats = 0);
+
 }  // namespace strata::poly

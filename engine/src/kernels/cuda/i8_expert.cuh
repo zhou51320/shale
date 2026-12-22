@@ -52,25 +52,25 @@ constexpr int I8_NT = 256;
 // 26B-A4B's QAT size keeps every expert in it)
 __host__ __device__ constexpr int i8_block_bytes(int t) {
     return t == 16 ? 66 : t == 17 ? 74 : t == 22 ? 82 : t == 18 ? 98 : t == 21 ? 110 : t == 20 ? 18 : t == 42 ? 18 : t == 23 ? 136 : t == 29 ? 56 : t == 6 ? 22 : t == 8 ? 34 :
-           t == 12 ? 144 : t == 13 ? 176 : t == 14 ? 210 : t == 7 ? 24 : t == 2 ? 18 : 0;
+           t == 11 ? 110 : t == 12 ? 144 : t == 13 ? 176 : t == 14 ? 210 : t == 7 ? 24 : t == 2 ? 18 : 0;
 }
 __host__ __device__ constexpr int i8_block_vals(int t) { return t == 20 || t == 6 || t == 8 || t == 7 || t == 2 ? 32 : t == 42 ? 64 : 256; }
 __host__ __device__ constexpr int i8_grid_words(int t) { return t == 16 ? 512 : t == 17 ? 1024 : t == 22 ? 2048 : t == 18 ? 256 : t == 21 ? 512 : t == 29 ? 2048 : 4; }
-__host__ __device__ constexpr bool i8_two_scales(int t) { return t == 17 || t == 22 || t == 29 || t == 14; }
+__host__ __device__ constexpr bool i8_two_scales(int t) { return t == 17 || t == 22 || t == 29 || t == 11 || t == 14; }
 __host__ __device__ constexpr bool i8_unit_scale(int t) { return t == 20 || t == 42 || t == 6 || t == 8 || t == 7; }
 __host__ __device__ constexpr bool i8_wide_scale(int t) { return t == 23; }   // scale -32..31: |sum x scale| can pass 2^23, plain 32-bit multiply
 __host__ __device__ constexpr bool i8_sign_type(int t) { return t == 16 || t == 17 || t == 18 || t == 21 || t == 22; }
-__host__ __device__ constexpr bool i8_gu_type(int t) { return t == 16 || t == 17 || t == 18 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 || t == 12 || t == 13 || t == 14 || t == 8; }   // (42: the Q2_0 pack gate/up; 8: Q8_0 gate/up of the Qwen3.6 Q8_0 set and the one Q8_0 layer of UD-Q6_K_XL)
-__host__ __device__ constexpr bool i8_d_type(int t) { return t == 20 || t == 42 || t == 6 || t == 8 || t == 7 || t == 13 || t == 14; }   // (13, 14: Q5_K / Q6_K down of UD-Q4_K_XL; n_ff must be a whole number of 256-value super-blocks, native_expert_i8_supported)
-// Third wave: the K-quants Q4_K (12), Q5_K (13), Q6_K (14) as gate/up and Q5_1 (7) as down.  Q4_K / Q5_K / Q5_1 have a per-32-value minimum: w = base * s * q + min, so
+__host__ __device__ constexpr bool i8_gu_type(int t) { return t == 16 || t == 17 || t == 18 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 || t == 11 || t == 12 || t == 13 || t == 14 || t == 8; }   // (11: Q3_K gate/up; 42: Q2_0; 8: Q8_0)
+__host__ __device__ constexpr bool i8_d_type(int t) { return t == 20 || t == 42 || t == 6 || t == 8 || t == 7 || t == 12 || t == 13 || t == 14; }   // (12, 13, 14: Q4_K / Q5_K / Q6_K down; n_ff must be a whole number of 256-value super-blocks, native_expert_i8_supported)
+// Third wave: the K-quants Q3_K (11), Q4_K (12), Q5_K (13), Q6_K (14) as gate/up and Q4_K/Q5_K/Q6_K/Q5_1 as down.  Q4_K / Q5_K / Q5_1 have a per-32-value minimum: w = base * s * q + min, so
 // sum w x = d_x (base s sum(q a) + min sum(a)): the kernel keeps d_x * sum(a) of every activation block in shared memory (s_as, summed with dp4a when the block is staged) and
-// the decode puts the float `min` (-dmin * m, or + m for Q5_1) in the fourth word of the scale record: one fma more per (row, entry, sub-block).  Q6_K has two int8 scales per 32
+// the decode puts the float `min` (-dmin * m, or + m for Q5_1) in the fourth word of the scale record: one fma more per (row, entry, sub-block).  Q3_K / Q6_K have two signed scales per 32
 // values and no minimum (the two-scale form).  These formats run on the tile-2..4 kernels only (no tile 8).
 __host__ __device__ constexpr bool i8_min_type(int t) { return t == 12 || t == 13 || t == 7; }
-__host__ __device__ constexpr bool i8_tile8_type(int t) { return !(t == 12 || t == 13 || t == 14 || t == 7); }
+__host__ __device__ constexpr bool i8_tile8_type(int t) { return !(t == 11 || t == 12 || t == 13 || t == 14 || t == 7); }
 // raw words one thread loads for a sub-block, and the packed words the decode reads (Q8_0: the 8 code words and the scale)
-template <int T> constexpr int I8NR = T == 8 ? 9 : T == 12 ? 12 : T == 13 ? 20 : T == 14 ? 18 : 6;
-template <int T> constexpr int I8NW = T == 8 ? 9 : T == 6 ? 6 : T == 7 ? 6 : T == 12 ? 10 : T == 13 || T == 14 ? 18 : 5;
+template <int T> constexpr int I8NR = T == 8 ? 9 : T == 11 ? 20 : T == 12 ? 12 : T == 13 ? 20 : T == 14 ? 18 : 6;
+template <int T> constexpr int I8NW = T == 8 ? 9 : T == 6 ? 6 : T == 7 ? 6 : T == 12 ? 10 : T == 11 || T == 13 || T == 14 ? 18 : 5;
 
 // Weight bytes are read through a GLOBAL address-space pointer on HIP: a flat load also counts in lgkmcnt, so every LDS wait of the dot loop then waited
 // for the prefetch that was meant to overlap it (iteration 2 compiled to flat_load + an immediate s_waitcnt vmcnt(0) before the first dot).
@@ -166,7 +166,15 @@ __device__ __forceinline__ I8Off i8_offs(uint32_t row_off, int wp) {
 template <int T>
 __device__ __forceinline__ void i8_load(I8P blob, const I8Off& of, int st, uint32_t (&r)[I8NR<T>]) {
     const uint32_t bi = (uint32_t) st >> 1, par = (uint32_t) st & 1;
-    if constexpr (T == 12 || T == 13) {   // Q4_K (144 bytes: d, dmin, 12 scale bytes, 128 code bytes) / Q5_K (176: d, dmin, 12 scale bytes, 32 qh bytes, 128 code bytes): sub-block ib = 4 par + wp
+    if constexpr (T == 11) {   // Q3_K (110 bytes, 2-byte aligned: hmask 32, qs 64, 12 scale bytes, d): sub-block ib = 4 par + wp
+        const uint32_t ib = 4 * par + (of.o1 - of.o0);
+        I8P b = blob + bi * 110 + of.o0;
+        I8P qs = b + 32 + 32 * (ib >> 2);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) { r[k] = i8_ld32(qs + 4 * k); r[8 + k] = i8_ld32(b + 4 * k); }
+        r[16] = i8_ld32(b + 96); r[17] = i8_ld32(b + 100); r[18] = i8_ld32(b + 104);
+        r[19] = i8_ld16(b + 108);
+    } else if constexpr (T == 12 || T == 13) {   // Q4_K (144 bytes: d, dmin, 12 scale bytes, 128 code bytes) / Q5_K (176: d, dmin, 12 scale bytes, 32 qh bytes, 128 code bytes): sub-block ib = 4 par + wp
         constexpr uint32_t BB = T == 12 ? 144 : 176, QS = T == 12 ? 16 : 48;
         const uint32_t ib = 4 * par + (of.o1 - of.o0);
         I8P b = blob + bi * BB + of.o0;
@@ -234,7 +242,16 @@ __device__ __forceinline__ void i8_load(I8P blob, const I8Off& of, int st, uint3
 }
 template <int T>
 __device__ __forceinline__ void i8_pack(const uint32_t (&r)[I8NR<T>], int ib, uint32_t (&w)[I8NW<T>]) {
-    if constexpr (T == 12 || T == 13) {
+    if constexpr (T == 11) {
+#pragma unroll
+        for (int k = 0; k < 16; ++k) w[k] = r[k];
+        const int a = ib >> 1, c = 2 * (ib & 1);
+        const uint32_t lw = ((a & 1) ? r[17] : r[16]) >> (4 * (a >> 1));
+        const uint32_t u0 = ((lw >> (8 * c)) & 15u) | (((r[18] >> (8 * c + 2 * a)) & 3u) << 4);
+        const uint32_t u1 = ((lw >> (8 * c + 8)) & 15u) | (((r[18] >> (8 * c + 8 + 2 * a)) & 3u) << 4);
+        w[16] = u0 | (u1 << 8);
+        w[17] = r[19];
+    } else if constexpr (T == 12 || T == 13) {
         // get_scale_min_k4(ib) from the 12 scale bytes (r[9..11]): ib < 4: sc = s[ib] & 63, m = s[ib + 4] & 63; else sc = (s[ib + 4] & 15) | (s[ib - 4] >> 6) << 4, m = (s[ib + 4] >> 4) | (s[ib] >> 6) << 4
         auto sb = [&](int j) -> uint32_t {   // (a select, not a dynamic index into the register array)
             const int jw = j >> 2;
@@ -317,7 +334,17 @@ template <int T>
 __device__ __forceinline__ void i8_convert(const uint32_t (&w)[I8NW<T>], const uint32_t* grid, const uint2* sg, const uint32_t (&kv)[4], uint32_t (&q)[8],
                                            int& m0, int& m1, float& base, int ib = 0, float* minv = nullptr) {
     // (the K-quants and Q5_1: ib = the sub-block's index in its 256-value super-block, minv = the float minimum of the (row, sub-block): Q4_K / Q5_K -dmin * m, Q5_1 +m)
-    if constexpr (T == 12 || T == 13) {   // Q4_K / Q5_K: code = nibble (ib & 1: high), plus the 5th bit (bit ib of the qh bytes) << 4 for Q5_K
+    if constexpr (T == 11) {   // Q3_K: (2 low bits of qs | 1 high bit of hmask << 2) - 4; two 6-bit scales (u - 32) per 32 values
+        const int sh = 2 * (ib & 3);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const uint32_t lo = (w[k] >> sh) & 0x03030303u, hi = ((w[8 + k] >> ib) & 0x01010101u) << 2;
+            q[k] = (((lo | hi) | 0x80808080u) - 0x04040404u) ^ 0x80808080u;
+        }
+        m0 = (int) (w[16] & 255u) - 32;
+        m1 = (int) ((w[16] >> 8) & 255u) - 32;
+        base = i8_half(w[17]);
+    } else if constexpr (T == 12 || T == 13) {   // Q4_K / Q5_K: code = nibble (ib & 1: high), plus the 5th bit (bit ib of the qh bytes) << 4 for Q5_K
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
             uint32_t v = (w[k] >> (4 * (ib & 1))) & 0x0F0F0F0Fu;
@@ -485,7 +512,7 @@ constexpr size_t I8_SMEM_48K = 48 * 1024;
 static_assert(I8Smem<16, 2>::bytes <= I8_SMEM_48K && I8Smem<17, 2>::bytes <= I8_SMEM_48K && I8Smem<18, 2>::bytes <= I8_SMEM_48K &&
               I8Smem<21, 2>::bytes <= I8_SMEM_48K && I8Smem<22, 2>::bytes <= I8_SMEM_48K && I8Smem<23, 2>::bytes <= I8_SMEM_48K &&
               I8Smem<29, 2>::bytes <= I8_SMEM_48K && I8Smem<20, 2>::bytes <= I8_SMEM_48K && I8Smem<42, 2>::bytes <= I8_SMEM_48K &&
-              I8Smem<6, 2>::bytes <= I8_SMEM_48K && I8Smem<8, 2>::bytes <= I8_SMEM_48K && I8Smem<12, 2>::bytes <= I8_SMEM_48K && I8Smem<13, 2>::bytes <= I8_SMEM_48K &&
+              I8Smem<6, 2>::bytes <= I8_SMEM_48K && I8Smem<8, 2>::bytes <= I8_SMEM_48K && I8Smem<11, 2>::bytes <= I8_SMEM_48K && I8Smem<12, 2>::bytes <= I8_SMEM_48K && I8Smem<13, 2>::bytes <= I8_SMEM_48K &&
               I8Smem<14, 2>::bytes <= I8_SMEM_48K && I8Smem<7, 2>::bytes <= I8_SMEM_48K,
               "the TM 2 tile of a covered format must fit 48 KB of shared memory per block");
 
@@ -1186,9 +1213,9 @@ size_t i8_sm(int tm, bool gg = false) {
 }
 size_t i8_smem_bytes(int gu, int dt, int tm, bool gg = false) {
     const size_t a = gu == 16 ? i8_sm<16>(tm, gg) : gu == 17 ? i8_sm<17>(tm, gg) : gu == 18 ? i8_sm<18>(tm, gg) : gu == 21 ? i8_sm<21>(tm, gg) : gu == 23 ? i8_sm<23>(tm, gg) :
-                     gu == 29 ? i8_sm<29>(tm, gg) : gu == 42 ? i8_sm<42>(tm, gg) : gu == 12 ? i8_sm<12>(tm, gg) : gu == 13 ? i8_sm<13>(tm, gg) : gu == 14 ? i8_sm<14>(tm, gg) :
+                     gu == 29 ? i8_sm<29>(tm, gg) : gu == 42 ? i8_sm<42>(tm, gg) : gu == 11 ? i8_sm<11>(tm, gg) : gu == 12 ? i8_sm<12>(tm, gg) : gu == 13 ? i8_sm<13>(tm, gg) : gu == 14 ? i8_sm<14>(tm, gg) :
                      gu == 8 ? i8_sm<8>(tm, gg) : i8_sm<22>(tm, gg);
-    const size_t b = dt == 20 ? i8_sm<20>(tm, gg) : dt == 6 ? i8_sm<6>(tm, gg) : dt == 8 ? i8_sm<8>(tm, gg) : dt == 7 ? i8_sm<7>(tm, gg) : dt == 13 ? i8_sm<13>(tm, gg) :
+    const size_t b = dt == 20 ? i8_sm<20>(tm, gg) : dt == 6 ? i8_sm<6>(tm, gg) : dt == 8 ? i8_sm<8>(tm, gg) : dt == 7 ? i8_sm<7>(tm, gg) : dt == 12 ? i8_sm<12>(tm, gg) : dt == 13 ? i8_sm<13>(tm, gg) :
                      dt == 14 ? i8_sm<14>(tm, gg) : i8_sm<42>(tm, gg);
     return a > b ? a : b;
 }

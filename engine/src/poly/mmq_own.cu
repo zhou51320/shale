@@ -509,8 +509,12 @@ void Mmq::mul(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols, size
                 kernels::dense_soa32_dequant_f16(ggml_type, (const char*) w + (size_t) e * stride, (int) w_cols, (int) w_rows, (uint16_t*) c.dq, stream);
             else if (soa_mode == 4)
                 kernels::dense_q8_soa_dequant_f16((const char*) w + (size_t) e * stride, (int) w_cols, (int) w_rows, (uint16_t*) c.dq, stream);
-            else if (soa_mode != 0)
-                kernels::iq3_soa_dequant_f16(ggml_type, (const char*) w + (size_t) e * stride, soa_mode, values, (uint16_t*) c.dq, stream);
+            else if (soa_mode != 0) {
+                // SHALE_V082_FIX_B1_SOA_FALLBACK: fail loudly instead of feeding uninitialized c.dq into cublasGemmEx
+                if (!kernels::iq3_soa_dequant_f16(ggml_type, (const char*) w + (size_t) e * stride, soa_mode, values, (uint16_t*) c.dq, stream))
+                    throw std::runtime_error("strata-poly prompt product: iq3_soa_dequant_f16 unsupported for type " +
+                                             std::to_string(ggml_type) + " soa_mode=" + std::to_string(soa_mode));
+            }
             else
                 kernels::iq_dequant_f16(ggml_type, (const char*) w + (size_t) e * stride, values, (uint16_t*) c.dq, stream);
             if (cublasGemmEx(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, (int) w_rows, (int) r, (int) w_cols, &one, c.dq, CUDA_R_16F,

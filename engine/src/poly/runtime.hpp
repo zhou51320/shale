@@ -155,6 +155,16 @@ public:
                     throw std::runtime_error("tensor " + t.name + " is in two of the model's files");
     }
 
+    /// Mount an additional GGUF file (e.g. an external PLE table shard) zero-copy into this Shards index.
+    void add_file(const std::string& path) {
+        auto f = std::make_unique<GgufFile>(path);
+        for (const TensorInfo& t : f->tensors())
+            if (!where_.emplace(t.name, Where{&t, f.get()}).second)
+                throw std::runtime_error("tensor " + t.name + " in " + path + " is already in the model's files");
+        paths_.push_back(path);
+        files_.push_back(std::move(f));
+    }
+
     const MetaValue* get(const std::string& key) const { return files_[0]->get(key); }
     const std::vector<std::string>& paths() const { return paths_; }
     const TensorInfo* find(const std::string& name) const {

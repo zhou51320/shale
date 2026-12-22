@@ -16,8 +16,10 @@ constexpr bool gdn_mma_arch(int major, int minor) {
     if (major == 7 && minor == 5) return true;
     return (major == 8 && (minor == 6 || minor == 9)) || (major == 12 && (minor == 0 || minor == 1));
 }
+// SHALE_V08_TP2_PHASE2A
 constexpr bool gdn_mma_shape(int dim, int heads, int key_heads, int rows, bool snapshots) {
-    return dim == 128 && key_heads == 16 && (heads == 16 || heads == 32 || heads == 48 || heads == 64) &&
+    return dim == 128 && (key_heads == 16 || key_heads == 8) && (heads % key_heads == 0) &&
+           (heads == 16 || heads == 32 || heads == 48 || heads == 64) &&
            rows >= 64 && rows <= INT_MAX / heads && !snapshots;
 }
 constexpr GdnMmaPath gdn_mma_schedule(int multiprocessors, int heads) {

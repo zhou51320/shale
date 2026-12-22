@@ -1,18 +1,26 @@
 {
-  "_comment": "Shale v0.6 Hardware-Verified Preset for Modded RTX 2080 Ti 22GB (sm_75, 7400 MHz MEM / +90 MHz GR). Replace /path/to/... placeholders before launching.",
+  "_comment": "Shale v0.6.1-single-gpu Preset for Modded RTX 2080 Ti 22GB (sm_75). GSQ-RCO IQ3_XXS has blk.40 MTP BUILT IN — DO NOT add --draft-model! All loop guards (text/thinking/tool-call) are opt-in and OFF by default.",
   "exe": "./build-shale-sm75/strata-poly",
-  "model": "/path/to/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-abliterated-00001-of-00002.gguf",
+  "model": "/path/to/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
   "tokenizer": "/path/to/qwen4/tokenizer",
+  "model_name": "qwen4-35b-a3b-iq3xxs-shale-v061",
   "host": "127.0.0.1",
-  "port": 8080,
+  "port": 8081,
+  "cors_origins": ["*"],
   "sampling": {
     "temperature": 0.7,
-    "top_p": 0.9
+    "top_p": 0.9,
+    "top_k": 20
   },
+  "reasoning_budget_tokens": 0,
   "answer_room": false,
   "min_max_tokens": 32768,
-  "reasoning_loop_recovery": "recover",
+  "reasoning_loop_recovery": false,
+  "reasoning_plan_loop_recovery": false,
+  "content_loop_recovery": false,
+  "tool_loop_guard": false,
   "env": {
+    "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
     "STRATA_PF_I8MMA_TURING": "1",
     "STRATA_Q8_V70": "1",
     "STRATA_GDN_MMA_TURING": "1",
@@ -53,7 +61,6 @@
     "--vram-pool",
     "--expert-swaps", "0",
     "--cpu-share", "0",
-    "--draft-vocab-file", "/path/to/qwen4-draft-80512-bilingual.bin",
-    "--draft-model", "/path/to/qwen4-mtp-1207.gguf"
+    "--draft-vocab-file", "/path/to/qwen4-draft-80512-bilingual.bin"
   ]
 }

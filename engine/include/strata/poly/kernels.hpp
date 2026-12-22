@@ -158,6 +158,35 @@ void store_q8_uva_ring_kv(const float* x_k, int8_t* k_codes, uint16_t* k_scales,
                           const float* x_v, int8_t* v_codes, uint16_t* v_scales, int8_t* h_v_codes, uint16_t* h_v_scales,
                           int n, int64_t pos, const long long* at, int rows, int ring, void* stream,
                           size_t rs = 0, size_t h_rs = 0);
+
+/// Shale v0.8 rk4v4 4-bit KV quantization constants & kernels (D=256 Sylvester FWHT-256 on Q/K + G64 Lloyd-Max K
+/// with least-squares FP16 scale; unrotated G32 absmax INT4 V with bias +8).
+inline constexpr float kRk4KScale = 2.7326f / 127.0f;
+
+/// In-place normalized Sylvester FWHT-256 (scale 1/16) over Q [rows, n_head, 256].
+/// Shares the exact same warp butterfly helper (`fwht256_warp_reg8`) as K in `store_rk4v4*`.
+void q_fwht256_inplace(float* q, int rows, int n_head, void* stream);
+
+/// Stores K (FWHT-256 + G64 Lloyd-Max 4-bit) and V (G32 absmax INT4 + 8) from row `pos`.
+/// `n` must be a multiple of 256 (n_kv * 256). Default strides (0): k_cs = n/2, k_ss = n/64, v_cs = n/2, v_ss = n/32.
+void store_rk4v4(const float* x_k, int8_t* k_codes, uint16_t* k_scales,
+                 const float* x_v, int8_t* v_codes, uint16_t* v_scales,
+                 int n, int64_t pos, int rows, void* stream,
+                 size_t k_cs = 0, size_t k_ss = 0, size_t v_cs = 0, size_t v_ss = 0);
+
+/// Device-position (`at`) variant of `store_rk4v4` (CUDA Graph capturable, optional ring wrap).
+void store_rk4v4_at(const float* x_k, int8_t* k_codes, uint16_t* k_scales,
+                    const float* x_v, int8_t* v_codes, uint16_t* v_scales,
+                    int n, const long long* at, int rows, int ring, void* stream,
+                    size_t k_cs = 0, size_t k_ss = 0, size_t v_cs = 0, size_t v_ss = 0);
+
+/// Fused K+V coalesced `rk4v4` write-through into both VRAM hot ring (`raw_row & (ring - 1)`) and UVA mapped host RAM
+/// (`raw_row`). `ring` must be a positive power of 2. CUDA Graph safe.
+void store_rk4v4_uva_ring_kv(const float* x_k, int8_t* k_codes, uint16_t* k_scales, int8_t* h_k_codes, uint16_t* h_k_scales,
+                             const float* x_v, int8_t* v_codes, uint16_t* v_scales, int8_t* h_v_codes, uint16_t* h_v_scales,
+                             int n, int64_t pos, const long long* at, int rows, int ring, void* stream,
+                             size_t k_cs = 0, size_t k_ss = 0, size_t v_cs = 0, size_t v_ss = 0,
+                             size_t h_k_cs = 0, size_t h_k_ss = 0, size_t h_v_cs = 0, size_t h_v_ss = 0);
 /// store_q8_at() for rows of different sequences: row r into codes[r] and scales[r] at the row at[2 * r] (step()'s
 /// pairs of position and turn).  Each row gets the bits a call of its own gives.  CUDA only.
 struct RowCaches {
@@ -482,6 +511,9 @@ struct Kvq8 {
     const int8_t* c_codes = nullptr;
     const uint16_t* c_scales = nullptr;
 };
+/// Alias for rk4v4 4-bit KV plane descriptor: `rs`/`h_rs` = packed byte stride per row (default kv_heads * D/2),
+/// `ss`/`h_ss` = FP16 scale count per row (K: default kv_heads * D/64; V: default kv_heads * D/32).
+using Kvrk4 = Kvq8;
 
 /// Causal attention for the tokens from position `pos`: token t attends the rows 0 to pos + t, or with `window`
 /// only the last `window` of them.  q: n_head * dim a token.  kcache and vcache: fp16, kv_heads * dim a row; the

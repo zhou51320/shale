@@ -54,8 +54,18 @@ protected:
     void on_reset() override;
     void set_df2_active(bool on) override;
     bool has_dflash2() const override { return df2_ != nullptr; }
+    // SHALE_V08_TP2_PHASE2A
+    bool output_is_sliced_at_runtime() const override {
+        if (tp2()) return false;
+        return (has_dflash2() && !df2_->uses_own_head()) ||
+               (!draft_head_q4_ && draft_ && opt_.window > 1 && !draft_head_.p && draft_rows() < n_vocab_);
+    }
     bool supports_spec_reject() const override {
-        return mtp_head_q4_ != nullptr && mtp_head_split22_ && gpu_sample_.ready && kernels::spec_reject_enabled();
+        /* SHALE_V082_TP2_MAX_SPEED: DFlash2 has full 80K head on Rank 0; TP=2 MTP uses Rank-0 full 80K head (mtp_head_q4_full_) */
+        return gpu_sample_.ready && kernels::spec_reject_enabled() &&
+               ((df2_ != nullptr && df2_active_) ||
+                (mtp_head_q4_ != nullptr && mtp_head_split22_ &&
+                 (!tp2() || !tp_draft_head_split_ || mtp_head_q4_full_ != nullptr)));
     }
     void on_keep_truncate(int64_t new_pos, int kept, int win) override;
     void on_after_keep(int64_t new_pos) override;
@@ -96,6 +106,7 @@ protected:
     void begin_step(const int32_t* tokens, int n) override;
     bool defer_begin_step_after_first(int n) const override;
     void on_after_first_part(const int32_t* tokens, int n) override;
+    void on_loaded() override;
     void on_after_whole_pass() override;
     void on_copy_seq(int from, int to) override;
     void layer_head(Layer& L, int il, int n) override;
@@ -107,12 +118,14 @@ protected:
     bool route_card_group(int il, int n, int32_t* ids, float* w, void* group_buf) override;
     bool route_card_group_lpt(int il, int n, int32_t* ids, float* w, void* group_buf, void* zero_out,
                               int n_embd) override;
+    // SHALE_V08_TP2_PHASE1B
     bool moe_sum_later(int n) const override {
 #if defined(STRATA_GPU_METAL)
         (void) n;
         return false;
 #else
-        if (!bell_ && !rows_of_ && !opt_.dump && n >= 1 && n <= 8) {
+        // SHALE_V08_TP2_PHASE4B_FIX: unlock 128-slot persistent LPT MoE fusion for W=9..16 (saves ~65-75ms!)
+        if (!bell_ && !rows_of_ && !opt_.dump && n >= 1 && n <= 16) {
             if (whole_rec_) return true;
             return uva_qsa_enabled() && decode_graph_sm75() && all_cached() && card_slots_ready() &&
                    all_moe_ids_supported_ && n * n_used_ <= card_rows();
@@ -125,12 +138,26 @@ protected:
     void block_rows(int64_t pos, int n) override;
     int head_key(int il, int n) const override;
     bool batch_heads() const override { return true; }
+    bool reads_by_layer() const override { return false; }
     bool rows_snaps() const override { return true; }
     int64_t turn(int64_t row) const override;
     void shift_rows(ptrdiff_t by) override;
 
 private:
     static constexpr int kPleRing = 32;
+    // Shale v0.8 TP=2 full unsharded head dimensions (for GGUF slicing)
+    int full_n_head_ = 0, full_n_kv_ = 0, full_k_heads_ = 0, full_v_heads_ = 0;
+    int full_d_inner_ = 0, full_conv_dim_ = 0;
+    bool tp_hc_split_now_ = false;
+    // SHALE_V08_TP2_PHASE2F_STEP1
+    // SHALE_V08_TP2_PHASE2I_STEP1
+    bool tp_hc_r_sharded_ = false;
+    bool gr_deferred_fo_f16_ = false;
+    // SHALE_V08_TP2_PHASE2I_STEP2
+    void* tp_gr_mixed_f16_dst_ = nullptr;
+    bool tp_gr_skip_f32_ = false;
+    bool tp_gr_canon_f32_ = false;
+    bool tp_gr_mixed_f16_written_ = false;
     static constexpr int kIdxRawRing = 32;
     static constexpr int kKvStageRows = 8192;
     static constexpr int kDf2Ring = DFlash2Drafter::kRing;
@@ -173,7 +200,8 @@ private:
         Dev wq, wk, wv, q_norm, k_norm;
         Dev idx_q_proj, idx_k_proj, idx_q_norm, idx_k_norm;
         float* idx_raw_ring = nullptr;   ///< seq_alloc: 32 * idx_dim floats
-        void*  idx_pool = nullptr;       ///< kv_alloc/seq_alloc: idx_dim (FP16 if idx_pool_f16_ else FP32) per idx_block rows
+        void*  idx_pool = nullptr;       ///< kv_alloc/seq_alloc: INT8 codes (128 B/blk), FP16 (256 B/blk), or FP32 (512 B/blk)
+        uint16_t* idx_pool_s = nullptr;  ///< Wave C1: FP16 per-block scale plane (2 B/blk) when idx_pool_i8_ is enabled
         uint16_t* keys = nullptr;
         uint16_t* vals = nullptr;
         int8_t*   k_codes = nullptr;
@@ -221,6 +249,10 @@ private:
         return r > 0 ? (r < kKvStageRows ? r : kKvStageRows) : 0;
     }
     bool codes_read() const { return opt_.kv_format == KvFmt::kQ8_0 || opt_.kv_format == KvFmt::kQ4_0; }
+    bool is_rk4v4() const { return opt_.kv_format == KvFmt::kRk4v4; }
+    int mtp_kv_ring() const;
+    int layer_kv_ring(int il) const;
+    int block_kv_ring(const Block& B) const;
     int qsa_top_blocks(int idx_block) const { return idx_block > 0 ? idx_top_k_ / idx_block : 0; }
     int qsa_dense_limit(int idx_block) const { return idx_block > 0 ? (qsa_top_blocks(idx_block) + 1) * idx_block - 1 : 0; }
 
@@ -258,6 +290,9 @@ private:
     bool hot_ring_direct(const Block& B, int64_t pos, int n) const;
     static bool uva_qsa_enabled();
     bool uva_qsa_direct(const Block& B) const;
+    static int mtp_kv_window();
+    bool is_mtp_block(const Block& B) const;
+    bool mtp_ring_window_active(const Block& B) const;
     void flush_block_to_host(Block& B, int64_t upto);
     void sync_hot_ring(int64_t pos);
     void turn_of(int64_t row, int32_t* thw) const;
@@ -284,6 +319,9 @@ private:
     void* mtp_head_q4_act_ = nullptr;
     int32_t* mtp_dvocab_ = nullptr;
     int mtp_head_rows_ = 0;
+    void* mtp_head_q4_full_ = nullptr;     // TP=2 Rank-0 full 80K Q4 Split-2/2 head for T>0 lossless spec_reject
+    int32_t* mtp_dvocab_full_ = nullptr;   // TP=2 Rank-0 full 80K vocab map
+    int mtp_full_rows_ = 0;
     bool draft_head_q4_ = false;
     bool mtp_head_split22_ = false;
     float theta_scale_ = 0.f, attn_scale_ = 0.f;
@@ -378,9 +416,14 @@ private:
     void* h_qsa_ks_ = nullptr;
     void* h_qsa_vs_ = nullptr;
 
-    // Shale v0.6 512K: Batch-coalesced cold KV staging pool (shared across all QSA layers, STRATA_PF_512K_V06)
+    // Shale v0.6 / Wave C1 512K-1M: Split-Plane INT8 / FP16 idx_pool + Non-negative FP16 score_ (STRATA_PF_512K_V06)
     bool idx_pool_f16_ = false;
-    size_t idx_pool_elem_bytes() const { return idx_pool_f16_ ? sizeof(uint16_t) : sizeof(float); }
+    bool idx_pool_i8_ = false;
+    bool score_f16_ = false;
+    size_t idx_pool_block_bytes() const {
+        if (idx_pool_i8_) return (size_t) idx_dim_ + sizeof(uint16_t);
+        return (size_t) idx_dim_ * (idx_pool_f16_ ? sizeof(uint16_t) : sizeof(float));
+    }
 
     int8_t* cold_k_codes_ = nullptr;
     uint16_t* cold_k_scales_ = nullptr;
@@ -417,8 +460,12 @@ private:
     bool in_keep_replay_ = false;
 
     // Optional external DFlash2 speculative block drafter (--draft-model / --dflash2)
+    // SHALE_V08_TP2_PHASE2D
     std::unique_ptr<DFlash2Drafter> df2_;
-    std::vector<int> df2_tap_slot_;
+    void* df2_tp2_head_ = nullptr;  ///< unsharded raw output.weight owned when TP=2 DFlash2 uses full/prefix head
+    std::vector<int> df2_tap_slot_;       ///< legacy mode 0: layer_tail hc_mean(r_) tap slot on il == tap_layer
+    std::vector<int> df2_head_tap_slot_;  ///< default mode 1: layer_head gr_read(hc_attn) xn_ tap slot on il == tap_layer + 1
+    int df2_tap_mode_ = 1;                ///< STRATA_DF2_TAP_MODE: 1 = gr_read(hc_attn) at il+1 (default), 0 = hc_mean(r_) at il
     float* h_df2_ring_ = nullptr;
     float* d_df2_stage_ = nullptr;
     float* d_df2_backup_ = nullptr;
@@ -429,6 +476,10 @@ private:
     bool df2_in_replay_ = false;
     bool df2_ring_dirty_ = false;
     bool df2_active_ = true;   ///< set_df2_active(): off skips the tap/drafter setup, the plain forward
+    bool df2_kv_foreign_ = false;
+    int64_t df2_kv_max_pos_ = 0;
+    int64_t df2_ring_lo_ = 0;
+    int64_t df2_ring_hi_ = 0;
     bool full_snaps_ = false;
     bool all_moe_ids_supported_ = false;
 

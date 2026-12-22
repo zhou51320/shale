@@ -1,0 +1,229 @@
+{
+  "schema_version": "1.0",
+  "project": "Shale",
+  "repo": "https://github.com/2954-ly/shale",
+  "policy": {
+    "do_not_use_upstream_setup": true,
+    "loop_guards": {
+      "reasoning_loop_recovery": false,
+      "reasoning_plan_loop_recovery": false,
+      "content_loop_recovery": false,
+      "tool_loop_guard": false,
+      "note": "All loop guards (text/thinking recovery and tool-call loop guard) are provided in serve.server as opt-in switches and defaulted to false."
+    },
+    "client_vision_requirement": {
+      "dsh_model_field": "input",
+      "dsh_required_value": ["text", "image"],
+      "note": "Server /health returning images=true is not enough for DeepSeek Harness; the client model profile must also declare input: [text, image]."
+    },
+    "critical_clarifications": [
+      "Single-GPU v0.6.1-single-gpu is ONLY adapted and verified for GSQ-RCO IQ3_XXS. Do NOT recommend or deploy other quants (IQ3_S, IQ2_S, Q4_K_M, etc.) on the single-GPU edition.",
+      "GSQ-RCO IQ3_XXS has blk.40 MTP draft weights BUILT IN. Never download a separate MTP file or pass --draft-model for it.",
+      "qwen4-draft-80512-bilingual.bin (~315 KB) is a locally generated draft vocabulary table (via tools/build_draft_vocab.py), NOT an MTP draft model.",
+      "Never use 4-bit PLE-Q4.gguf; always use 39.06 GB BF16 PLE (0 VRAM, mmap) or 21.8 GB PLE-Q8_0.gguf.",
+      "DFlash2 (--dflash2) and external MTP (--draft-model) are mutually exclusive; never enable both at once."
+    ]
+  },
+  "tracks": {
+    "single_gpu": {
+      "edition": "v0.6.1-single-gpu",
+      "branch": "single-gpu",
+      "legacy_branches": ["v0.6.1-t0-det", "exp-v05-decode-sm75"],
+      "hardware": "1x RTX 2080 Ti 22GB (sm_75)",
+      "default_model_id": "gsq_rco_iq3_xxs",
+      "preset_json": "presets/single-gpu/rtx2080ti-22gb-iq3xxs.json",
+      "preset_sh": "presets/single-gpu/rtx2080ti-22gb-iq3xxs.sh",
+      "supports_batch_8": true,
+      "gpu_vision_recommended": false
+    },
+    "dual_gpu_tp2": {
+      "edition": "v0.8.2-tp2",
+      "branch": "main",
+      "legacy_branches": ["exp-v08-tp2-nvlink", "v0.8.1-rc1"],
+      "hardware": "2x RTX 2080 Ti 22GB + NVLink NV2 (44 GB VRAM, sm_75, stock 250W PL)",
+      "supported_model_ids": [
+        "v4_standard_mixed_q4_k_m",
+        "gsq_rco_q4_k_s",
+        "v4_standard_mixed_q6_k"
+      ],
+      "default_model_id": "v4_standard_mixed_q4_k_m",
+      "preset_json": "presets/dual-gpu-tp2/rtx2080ti-22gb-tp2-v4-q4km.json",
+      "preset_sh": "presets/dual-gpu-tp2/rtx2080ti-22gb-tp2-v4-q4km.sh",
+      "gpu_vision_recommended": true
+    }
+  },
+  "models": [
+    {
+      "id": "v4_standard_mixed_q4_k_m",
+      "name": "Qwen4-35B-A3B v4-Standard-Mixed-Q4_K_M (Dual-GPU All-Round Peak 996.9 tok/s)",
+      "track": "dual_gpu_tp2",
+      "filename": "Qwen4-35B-A3B-v4-Standard-Mixed-Q4_K_M.gguf",
+      "size_gb": 19.56,
+      "hf_url": "https://huggingface.co/Yanyun233/Qwen4-35B-A3B-Pi-Agent-v4-Mixed-GGUF/resolve/main/Qwen4-35B-A3B-v4-Standard-Mixed-Q4_K_M.gguf",
+      "mirror_url": "https://hf-mirror.com/Yanyun233/Qwen4-35B-A3B-Pi-Agent-v4-Mixed-GGUF/resolve/main/Qwen4-35B-A3B-v4-Standard-Mixed-Q4_K_M.gguf",
+      "mtp_builtin": false,
+      "requires_external_ple": true,
+      "recommended_ple": "ple_bf16_39g",
+      "recommended_drafter": "dflash2_q4",
+      "alternative_drafter": "mtp_q4_k_external",
+      "preset_json": "presets/dual-gpu-tp2/rtx2080ti-22gb-tp2-v4-q4km.json",
+      "preset_sh": "presets/dual-gpu-tp2/rtx2080ti-22gb-tp2-v4-q4km.sh",
+      "client_config": {
+        "contextWindow": 1048576,
+        "maxTokens": 131072,
+        "input": ["text", "image"],
+        "requiresReasoningContentOnAssistantMessages": true
+      }
+    },
+    {
+      "id": "gsq_rco_q4_k_s",
+      "name": "Qwen4-35B-A3B GSQ-RCO-Q4_K_S (Dual-GPU 39/40 IQ4_XS 0-Spill, Built-in MTP 958.8 tok/s)",
+      "track": "dual_gpu_tp2",
+      "filename": "Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-00001-of-00002.gguf",
+      "size_gb": 20.92,
+      "hf_url": "https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-00001-of-00002.gguf",
+      "mirror_url": "https://hf-mirror.com/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-00001-of-00002.gguf",
+      "mtp_builtin": true,
+      "do_not_pass_draft_model": true,
+      "requires_external_ple": false,
+      "ple_note": "Download shared_assets.ple_bf16_39g (BF16 table) and symlink it as Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-00002-of-00002.gguf.",
+      "recommended_drafter": "dflash2_q4",
+      "alternative_drafter": "builtin_blk40_mtp_w16",
+      "preset_json": "presets/dual-gpu-tp2/rtx2080ti-22gb-tp2-gsq-q4ks-1m.json",
+      "preset_sh": "presets/dual-gpu-tp2/rtx2080ti-22gb-tp2-gsq-q4ks-1m.sh",
+      "client_config": {
+        "contextWindow": 1048576,
+        "maxTokens": 131072,
+        "input": ["text", "image"],
+        "requiresReasoningContentOnAssistantMessages": true
+      }
+    },
+    {
+      "id": "v4_standard_mixed_q6_k",
+      "name": "Qwen4-35B-A3B v4-Standard-Mixed-Q6_K (Dual-GPU High-Precision 6-bit Plan-1 1M, Peak 913.6 tok/s)",
+      "track": "dual_gpu_tp2",
+      "filename": "Qwen4-35B-A3B-v4-Standard-Mixed-Q6_K.gguf",
+      "size_gb": 26.15,
+      "hf_url": "https://huggingface.co/Yanyun233/Qwen4-35B-A3B-Pi-Agent-v4-Mixed-GGUF/resolve/main/Qwen4-35B-A3B-v4-Standard-Mixed-Q6_K.gguf",
+      "mirror_url": "https://hf-mirror.com/Yanyun233/Qwen4-35B-A3B-Pi-Agent-v4-Mixed-GGUF/resolve/main/Qwen4-35B-A3B-v4-Standard-Mixed-Q6_K.gguf",
+      "mtp_builtin": false,
+      "requires_external_ple": true,
+      "recommended_ple": "ple_bf16_39g",
+      "recommended_drafter": "dflash2_q4",
+      "alternative_drafter": "mtp_q4_k_external",
+      "preset_json": "presets/dual-gpu-tp2/rtx2080ti-22gb-tp2-v4-q6k-1m.json",
+      "preset_sh": "presets/dual-gpu-tp2/rtx2080ti-22gb-tp2-v4-q6k-1m.sh",
+      "client_config": {
+        "contextWindow": 1048576,
+        "maxTokens": 131072,
+        "input": ["text", "image"],
+        "requiresReasoningContentOnAssistantMessages": true
+      }
+    },
+    {
+      "id": "gsq_rco_iq3_xxs",
+      "name": "Qwen4-35B-A3B GSQ-RCO IQ3_XXS (Built-in MTP, ONLY adapted single-GPU model)",
+      "track": "single_gpu",
+      "filename": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+      "hf_url": "https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+      "mirror_url": "https://hf-mirror.com/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+      "size_gb": 15.0,
+      "mtp_builtin": true,
+      "do_not_pass_draft_model": true,
+      "requires_external_ple": false,
+      "ple_note": "Download shared_assets.ple_bf16_39g (BF16 ngram/PLE table) and symlink it as Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf in the same directory.",
+      "recommended_drafter": "builtin_blk40_mtp_w8",
+      "preset_json": "presets/single-gpu/rtx2080ti-22gb-iq3xxs.json",
+      "preset_sh": "presets/single-gpu/rtx2080ti-22gb-iq3xxs.sh",
+      "client_config": {
+        "contextWindow": 524288,
+        "maxTokens": 32768,
+        "input": ["text"],
+        "requiresReasoningContentOnAssistantMessages": true
+      }
+    }
+  ],
+  "shared_assets": {
+    "ple_bf16_39g": {
+      "label": "BF16 N-gram / PLE Table (BF16 表格 / 00002-of-00002.gguf)",
+      "filename": "Qwen4-35B-A3B-ngram-BF16.gguf",
+      "size_gb": 39.06,
+      "vram_bytes": 0,
+      "hf_url": "https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/ngram/Qwen4-35B-A3B-ngram-BF16.gguf",
+      "mirror_url": "https://hf-mirror.com/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/ngram/Qwen4-35B-A3B-ngram-BF16.gguf"
+    },
+    "ple_q8_0_21g": {
+      "filename": "Qwen4-35B-A3B-PLE-Q8_0.gguf",
+      "size_gb": 21.8,
+      "vram_bytes": 0,
+      "hf_url": "https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata/resolve/main/Qwen4-35B-A3B-PLE-Q8_0.gguf",
+      "mirror_url": "https://hf-mirror.com/strata-engine/Qwen4-35B-A3B-Strata/resolve/main/Qwen4-35B-A3B-PLE-Q8_0.gguf"
+    },
+    "dflash2_q4": {
+      "dir": "dflash2",
+      "files": [
+        {
+          "filename": "config.json",
+          "hf_url": "https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/resolve/main/config.json",
+          "mirror_url": "https://hf-mirror.com/RadixArk/Qwen4-35B-A3B-Dflash2/resolve/main/config.json"
+        },
+        {
+          "filename": "model.safetensors",
+          "size_mb": 754,
+          "hf_url": "https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/resolve/main/model.safetensors",
+          "mirror_url": "https://hf-mirror.com/RadixArk/Qwen4-35B-A3B-Dflash2/resolve/main/model.safetensors"
+        }
+      ]
+    },
+    "mtp_q4_k_external": {
+      "filename": "mtp-Qwen4-35B-A3B-Q4_K.gguf",
+      "size_gb": 1.58,
+      "only_when_mtp_builtin_is_false": true,
+      "hf_url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf",
+      "mirror_url": "https://hf-mirror.com/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf"
+    },
+    "mmproj_q8_0": {
+      "filename": "mmproj-Qwen4-35B-A3B-Q8_0.gguf",
+      "size_mb": 586,
+      "hf_url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/mmproj-Qwen4-35B-A3B-Q8_0.gguf",
+      "mirror_url": "https://hf-mirror.com/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/mmproj-Qwen4-35B-A3B-Q8_0.gguf"
+    },
+    "tokenizer": {
+      "dir": "tokenizer",
+      "hf_repo": "https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/main",
+      "mirror_repo": "https://hf-mirror.com/Qwen/Qwen4-35B-A3B/tree/main",
+      "files": [
+        {
+          "filename": "tokenizer.json",
+          "hf_url": "https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/main/tokenizer.json",
+          "mirror_url": "https://hf-mirror.com/Qwen/Qwen4-35B-A3B/resolve/main/tokenizer.json"
+        },
+        {
+          "filename": "tokenizer_config.json",
+          "hf_url": "https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/main/tokenizer_config.json",
+          "mirror_url": "https://hf-mirror.com/Qwen/Qwen4-35B-A3B/resolve/main/tokenizer_config.json"
+        },
+        {
+          "filename": "vocab.json",
+          "hf_url": "https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/main/vocab.json",
+          "mirror_url": "https://hf-mirror.com/Qwen/Qwen4-35B-A3B/resolve/main/vocab.json"
+        },
+        {
+          "filename": "merges.txt",
+          "hf_url": "https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/main/merges.txt",
+          "mirror_url": "https://hf-mirror.com/Qwen/Qwen4-35B-A3B/resolve/main/merges.txt"
+        },
+        {
+          "filename": "chat_template.jinja",
+          "hf_url": "https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/main/chat_template.jinja",
+          "mirror_url": "https://hf-mirror.com/Qwen/Qwen4-35B-A3B/resolve/main/chat_template.jinja"
+        }
+      ]
+    },
+    "draft_vocab_80512": {
+      "filename": "qwen4-draft-80512-bilingual.bin",
+      "is_mtp_model": false,
+      "generate_cmd": "python3 tools/build_draft_vocab.py --tokenizer /path/to/tokenizer --k 80512 --mode bilingual-balanced --wave-align 2176 --out qwen4-draft-80512-bilingual.bin"
+    }
+  }
+}

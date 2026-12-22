@@ -73,6 +73,14 @@ public:
         std::vector<int> tap_layers;
     };
 
+    struct SpecParams {
+        float   temperature = 0.0f;
+        float   top_p       = 1.0f;
+        float   min_p       = 0.0f;
+        int32_t top_k       = 0;
+        float   u[kMaxDrafts] = {};
+    };
+
     /// Device embedding gather callback: tok_dev[0..n-1] -> out_dev[n][hidden_size] fp32 on stream.
     using EmbedFn = std::function<void(const int32_t* tok_dev, int n, float* out_dev, void* stream)>;
     /// Host embedding fallback: token id -> out_host[hidden_size] fp32.
@@ -140,9 +148,15 @@ public:
     /// Toggle CUDA/HIP graph execution (enabled by default; useful for diagnostics / profiling).
     void set_graphs_enabled(bool on);
 
+    /// Arm optional T > 0 lossless speculative rejection sampling for the next draft() / draft_launch().
+    /// `d_draft_slots` points to device `strata::kernels::DraftDistSlot[kMaxDrafts]` (or nullptr to disable).
+    void set_spec_params(const SpecParams& sp, void* d_draft_slots);
+    void clear_spec_params();
+
     // ---- Inspection & diagnostics ----
     bool loaded() const;
     bool bound() const;
+    bool uses_own_head() const;
     const Config& config() const;
     WeightQuant weight_quant() const;
     const char* weight_quant_name() const;

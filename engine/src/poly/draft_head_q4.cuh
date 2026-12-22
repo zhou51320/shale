@@ -820,11 +820,12 @@ __global__ void __launch_bounds__(256) dhq4_split22_stage1_kernel(
 // Stage 2: 68-CTA online log-sum-exp over surviving candidates (`lo2` exact refinement) + tail `[max-26, max-14)`.
 // When `d_spec != nullptr && d_spec->temperature > 0.0f`, also collects exact candidates within `g_max_a - 12.0f`
 // into `ctrl->cand_{val,id}` for graph-safe T > 0 sparse speculative rejection sampling.
+// SHALE_V08_TP2_PHASE2F_STEP2: optional out_lse[2]={gm, gs} for exact Dual-GPU 40K+40K CPU log-sum-exp merge (0 spill, Graph-safe)
 __global__ void __launch_bounds__(256) dhq4_split22_stage2_likeliest_kernel(
     const uint2* __restrict__ lo2, const uint16_t* __restrict__ scales, const int32_t* __restrict__ xq_i32,
     const float* __restrict__ xd, const int32_t* __restrict__ xsum_raw, const float* __restrict__ y_scratch,
     int n_in, int64_t n_rows, float scale, Dhq4Split22Ctrl* __restrict__ ctrl, Likeliest* __restrict__ out_guess,
-    const kernels::DraftSpecParams* __restrict__ d_spec) {
+    const kernels::DraftSpecParams* __restrict__ d_spec, float* __restrict__ out_lse = nullptr) {
     constexpr float kExactMargin = 14.0f;
     constexpr float kTailMargin = 26.0f;
     constexpr float kSpecMargin = 12.0f;
@@ -922,6 +923,10 @@ __global__ void __launch_bounds__(256) dhq4_split22_stage2_likeliest_kernel(
             ctrl->exact_sum = gs;
             out_guess->token = gi;
             out_guess->prob = gs > 0.0f ? (1.0f / gs) : 0.0f;
+            if (out_lse) {
+                out_lse[0] = gm;
+                out_lse[1] = gs;
+            }
         }
     }
 }
@@ -1743,6 +1748,48 @@ void q4_draft_head_split22_pick(const void* split22_head, const float* x, void* 
         lo2, scales, xq_i32, xd, xs, y_scratch, n_in, n_rows, scale, ctrl, out_guess, d_spec);
     dhq4_launched("q4_draft_head_split22_stage2");
 
+    if (d_spec && d_slots) {
+        static const int finalize_fast = [] {
+            const char* v = std::getenv("STRATA_DHQ4_FINALIZE_FAST");
+            return (v != nullptr && (v[0] == '0' || v[0] == 'n' || v[0] == 'N')) ? 0 : 1;
+        }();
+        dhq4_split22_spec_finalize_kernel<<<1, 256, 0, dhq4_cs(stream)>>>(
+            ctrl, d_spec, vocab_dev, d_slots, out_guess, finalize_fast);
+        dhq4_launched("q4_draft_head_split22_spec_finalize");
+    }
+}
+
+void q4_draft_head_split22_pick_lse(const void* split22_head, const float* x, void* act_buf, float* y_scratch,
+                                    int n_in, int64_t n_rows, float scale, Likeliest* out_guess, void* stream,
+                                    const kernels::DraftSpecParams* d_spec, const int32_t* vocab_dev,
+                                    kernels::DraftDistSlot* d_slots, float* out_lse) {
+    if (!split22_head || !x || !act_buf || !y_scratch || !out_guess || n_in <= 0 || (n_in % 32) != 0 || n_rows <= 0)
+        throw std::invalid_argument("q4_draft_head_split22_pick_lse: invalid pointer or shape");
+    const int nb = n_in / 32;
+    const size_t plane_bytes = dhq4_align256((size_t) n_rows * (size_t) (n_in / 4));
+    const size_t scales_bytes = dhq4_align256((size_t) n_rows * (size_t) nb * sizeof(uint16_t));
+    const uint8_t* wbase = static_cast<const uint8_t*>(split22_head);
+    const uint2* hi2 = reinterpret_cast<const uint2*>(wbase);
+    const uint16_t* scales = reinterpret_cast<const uint16_t*>(wbase + plane_bytes);
+    const uint2* lo2 = reinterpret_cast<const uint2*>(wbase + plane_bytes + scales_bytes);
+    const size_t xq_bytes = dhq4_align256((size_t) n_in);
+    const size_t xd_bytes = dhq4_align256((size_t) nb * sizeof(float));
+    const size_t xs_bytes = dhq4_align256((size_t) nb * sizeof(int32_t));
+    uint8_t* ab = static_cast<uint8_t*>(act_buf);
+    int8_t* xq = reinterpret_cast<int8_t*>(ab);
+    float* xd = reinterpret_cast<float*>(ab + xq_bytes);
+    int32_t* xs = reinterpret_cast<int32_t*>(ab + xq_bytes + xd_bytes);
+    Dhq4Split22Ctrl* ctrl = reinterpret_cast<Dhq4Split22Ctrl*>(ab + xq_bytes + xd_bytes + xs_bytes);
+    dhq4_quant_act_split22_kernel<<<(unsigned) ((nb + 7) / 8), 256, 0, dhq4_cs(stream)>>>(x, n_in, xq, xd, xs, ctrl);
+    dhq4_launched("q4_draft_head_split22_quant");
+    const unsigned grid = (unsigned) ((n_rows + 31) / 32);
+    const int32_t* xq_i32 = reinterpret_cast<const int32_t*>(xq);
+    dhq4_split22_stage1_kernel<<<grid, 256, 0, dhq4_cs(stream)>>>(
+        hi2, scales, xq_i32, xd, xs, n_in, n_rows, scale, y_scratch, ctrl);
+    dhq4_launched("q4_draft_head_split22_stage1");
+    dhq4_split22_stage2_likeliest_kernel<<<kDhq4Split22Ctas, 256, 0, dhq4_cs(stream)>>>(
+        lo2, scales, xq_i32, xd, xs, y_scratch, n_in, n_rows, scale, ctrl, out_guess, d_spec, out_lse);
+    dhq4_launched("q4_draft_head_split22_stage2");
     if (d_spec && d_slots) {
         static const int finalize_fast = [] {
             const char* v = std::getenv("STRATA_DHQ4_FINALIZE_FAST");

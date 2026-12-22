@@ -64,6 +64,31 @@ public:
 
     Gate gate;
 
+    Guesses() : fixed_(fixed_env_enabled()) {}
+
+    /// Fixed-cost deterministic mode: ignores wall-clock round/draft timings (and CUDA Graph capture flags) so
+    /// identical prompts always choose identical verification window sizes.
+    /// Controlled by STRATA_GUESS_FIXED=1|0; when unset, inherits STRATA_SPEC_FIXED=1.
+    static int fixed_env_override() {
+        static const int ov = [] {
+            const char* v = std::getenv("STRATA_GUESS_FIXED");
+            if (v && v[0] != '\0') {
+                if (v[0] == '0' || v[0] == 'n' || v[0] == 'N') return 0;
+                return 1;
+            }
+            const char* s = std::getenv("STRATA_SPEC_FIXED");
+            if (s && s[0] == '1') return 1;
+            return -1;
+        }();
+        return ov;
+    }
+    static bool fixed_env_enabled() { return fixed_env_override() == 1; }
+
+    void set_fixed(bool on) { fixed_ = on; }
+    /* SHALE_V082_FIX_T0_SLOPE: allow full-VRAM TP=2 flat static ratios without wall-clock reads */
+    void set_fixed_ratios(double step, double ask) { fixed_step_ov_ = step; fixed_ask_ov_ = ask; }
+    bool fixed() const { return fixed_; }
+
     /// A round begins.  `blocks`: the block may be asked in it.  `at_once`: the first draft call makes the whole
     /// block's guesses and the later ones only read them.  Returns whether it is asked at all.
     bool begin(bool blocks, const spec::DraftPolicy& policy, bool at_once = false) {
@@ -76,6 +101,10 @@ public:
         prev_asked_at_ = asked_at_;
         sure_ = tokens_ = 1.0;
         last_n_ = 0;
+        if (fixed_) {
+            one_ = 1.0;
+            return blocks;
+        }
         one_ = at_[1] ? ms_[1] : policy.cost_ms(1);   // a token alone is the measure, old or not
         return blocks && gate.ask();
     }
@@ -83,6 +112,11 @@ public:
     /// Whether the block is asked for a guess more, the window having n of them.
     bool wants(int n) {
         const int to = n + 2;   // the window's tokens with this guess
+        if (fixed_) {
+            more_ = fixed_step_ratio(at_once_);
+            const double ask = (!at_once_ || n == 0) ? fixed_ask_ratio(at_once_) : 0.0;
+            return sure_ * round_ms(to - 1) > tokens_ * (more_ * one_ + ask);
+        }
         const bool dyn = dyn_window_enabled() && !at_once_;
         const double min_more = dyn ? 0.10 : 0.2;
         more_ = knows(to) ? std::clamp((ms_[to] - round_ms(to - 1)) / one_, min_more, 0.8) : unmeasured_step();
@@ -95,12 +129,14 @@ public:
     /// The block's guess after n others, right with probability p; asking took `ms`.  Returns whether it joins
     /// the window.
     bool takes(int n, double p, double ms) {
-        round_ask_ms_ += ms;
-        if (ms > 0.0 && (!at_once_ || n == 0)) {
-            ask_ms_ = fresh(asked_at_) ? ask_ms_ + 0.1 * (std::min(ms, 2.0 * ask_ms_) - ask_ms_) : ms;
-            asked_at_ = round_;
-        } else if (ms == 0.0 && asked_at_) {
-            asked_at_ = round_;
+        if (!fixed_) {
+            round_ask_ms_ += ms;
+            if (ms > 0.0 && (!at_once_ || n == 0)) {
+                ask_ms_ = fresh(asked_at_) ? ask_ms_ + 0.1 * (std::min(ms, 2.0 * ask_ms_) - ask_ms_) : ms;
+                asked_at_ = round_;
+            } else if (ms == 0.0 && asked_at_) {
+                asked_at_ = round_;
+            }
         }
         ++asked_;
         const double eff_p =
@@ -122,23 +158,26 @@ public:
     /// tokens / ms using online per-position confidence calibration and measured verify latencies.
     int choose_block(const float* p, int n, double ask_ms) {
         n = std::clamp(n, 0, kMaxD);
-        round_ask_ms_ += ask_ms;
-        if (ask_ms > 0.0) {
-            ask_ms_ = fresh(asked_at_) ? ask_ms_ + 0.1 * (std::min(ask_ms, 2.0 * ask_ms_) - ask_ms_) : ask_ms;
-            asked_at_ = round_;
-        } else if (asked_at_) {
-            asked_at_ = round_;   // keep measured draft cost fresh across consecutive fused single-sync rounds
+        if (!fixed_) {
+            round_ask_ms_ += ask_ms;
+            if (ask_ms > 0.0) {
+                ask_ms_ = fresh(asked_at_) ? ask_ms_ + 0.1 * (std::min(ask_ms, 2.0 * ask_ms_) - ask_ms_) : ask_ms;
+                asked_at_ = round_;
+            } else if (asked_at_) {
+                asked_at_ = round_;   // keep measured draft cost fresh across consecutive fused single-sync rounds
+            }
         }
         asked_ = n;
         for (int i = 0; i < n; ++i) last_p_[i] = p[i];
         last_n_ = n;
         if (n <= 0) return 0;
 
-        // Estimate marginal verify cost per extra token from fresh measured latencies
-        const double step = estimate_step_ms(n + 1);
-        const double ask_base = fresh(asked_at_) ? ask_ms_ : 0.0;
+        // Estimate marginal verify cost per extra token from fresh measured latencies (or static ratios in fixed mode)
+        const double step = fixed_ ? fixed_step_ratio(true) : estimate_step_ms(n + 1);
+        const double ask_base = fixed_ ? fixed_ask_ratio(true) : (fresh(asked_at_) ? ask_ms_ : 0.0);
         auto cost_for = [&](int t) -> double {
             if (t <= 1) return ask_base + one_;
+            if (fixed_) return ask_base + one_ + step * double(t - 1);
             if (knows(t)) return ask_base + ms_[t];
             // Interpolate if bracketed by two fresh measurements, else extrapolate with measured marginal slope
             int lo = -1, hi = -1;
@@ -178,6 +217,12 @@ public:
                 best_k = k;
             }
         }
+        // SHALE_V08_TP2_PHASE6E_POLISH: optional min draft depth floor for TP=2 cheap parallel DFlash2 verification
+        static const int min_d = [] {
+            const char* v = std::getenv("STRATA_DF2_MIN_DRAFTS");
+            return (v && v[0] != '\0') ? std::clamp(std::atoi(v), 0, 7) : 0;
+        }();
+        if (min_d > 0 && best_k < min_d) best_k = std::min(n, min_d);
         return best_k;
     }
 
@@ -192,7 +237,7 @@ public:
         }
     }
 
-    bool has_ask_ms() const { return fresh(asked_at_) && ask_ms_ > 0.0; }
+    bool has_ask_ms() const { return fixed_ || (fresh(asked_at_) && ask_ms_ > 0.0); }
 
     static bool dcut_enabled() {
         static const bool on = [] {
@@ -214,6 +259,7 @@ public:
     /// which is the policy's too: none for a round that recorded launches, which took many rounds' time.
     /// `fused`: true when the window also ran the next round's draft block inside the same GPU sync.
     double end(int t, int wrote, double ms, bool recorded, bool fused = false) {
+        if (fixed_) return 0.0;
         if (recorded) {
             ask_ms_ = prev_ask_ms_;
             asked_at_ = prev_asked_at_;
@@ -247,18 +293,57 @@ private:
                 hi = t;
                 break;
             }
+        // SHALE_V08_TP2_PHASE6D_ALLROUND: allow flatter TP=2 verify slope floor for D-cut (STRATA_DCUT_SLOPE_FLOOR default 0.06 vs old 0.16)
+        static const double slope_floor = [] {
+            const char* v = std::getenv("STRATA_DCUT_SLOPE_FLOOR");
+            if (v && v[0] != '\0') {
+                const double x = std::strtod(v, nullptr);
+                if (x >= 0.01 && x <= 0.50) return x;
+            }
+            return 0.03; // SHALE_V08_TP2_PHASE6E_POLISH
+        }();
         if (hi >= 2 && one_ > 0.0) {
             const double slope = (ms_[hi] - one_) / double(hi - 1);
-            return std::clamp(slope, 0.16 * one_, 0.95 * one_);
+            return std::clamp(slope, slope_floor * one_, 0.95 * one_);
         }
-        return 0.25 * one_;
+        return std::min(0.25, slope_floor * 2.5) * one_;
+    }
+    double fixed_step_ratio(bool at_once) const {
+        static const double env_step = [] {
+            const char* v = std::getenv("STRATA_GUESS_FIXED_STEP");
+            if (v && v[0] != '\0') {
+                const double x = std::strtod(v, nullptr);
+                if (x >= 0.01 && x <= 0.95) return x;
+            }
+            return -1.0;
+        }();
+        if (env_step > 0.0) return env_step;
+        if (fixed_step_ov_ > 0.0) return fixed_step_ov_;
+        if (at_once) return 0.18;
+        return dyn_window_enabled() ? 0.15 : kUnmeasured;
+    }
+    double fixed_ask_ratio(bool at_once) const {
+        static const double env_ask = [] {
+            const char* v = std::getenv("STRATA_GUESS_FIXED_ASK");
+            if (v && v[0] != '\0') {
+                const double x = std::strtod(v, nullptr);
+                if (x >= 0.0 && x <= 2.0) return x;
+            }
+            return -1.0;
+        }();
+        if (env_ask >= 0.0) return env_ask;
+        if (fixed_ask_ov_ >= 0.0) return fixed_ask_ov_;
+        return at_once ? 0.15 : 0.08;
     }
     double unmeasured_step() const { return (dyn_window_enabled() && !at_once_) ? 0.18 : kUnmeasured; }
     // what a round with a window of t tokens takes: as measured, or a token more than the next shorter one
     double round_ms(int t) const {
+        if (fixed_) return t <= 1 ? one_ : one_ + fixed_step_ratio(at_once_) * double(t - 1) * one_;
         return t <= 1 ? one_ : knows(t) ? ms_[t] : round_ms(t - 1) + unmeasured_step() * one_;
     }
 
+    bool fixed_ = false;
+    double fixed_step_ov_ = -1.0, fixed_ask_ov_ = -1.0;
     long long round_ = 0;                            // the first is 1
     double ms_[spec::DraftPolicy::kMaxT + 1] = {};   // a round's verify time by its window's tokens
     long long at_[spec::DraftPolicy::kMaxT + 1] = {};   // the round that time is of; 0: none yet

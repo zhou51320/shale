@@ -118,6 +118,24 @@ __device__ __forceinline__ float h16_to_f32(uint16_t bits) {
     return __half2float(__ushort_as_half(bits));
 }
 
+// Shale v0.8 rk4v4 branchless register LUT: 4 packed 4-bit K indices (p16) -> 4 signed int8_t in +-{6,18,31,44,58,75,96,127}.
+// Zero local memory, zero SMEM, zero branches; single PRMT LUT + carry-free two's-complement negate (mag >= 6 > 0).
+__device__ __forceinline__ uint32_t unpack_rk4_k_4(uint32_t p16) {
+    constexpr uint32_t kMagLo = 0x2C1F1206u;  // {6, 18, 31, 44}
+    constexpr uint32_t kMagHi = 0x7F604B3Au;  // {58, 75, 96, 127}
+    const uint32_t mag4  = __byte_perm(kMagLo, kMagHi, p16 & 0x7777u);
+    const uint32_t ones4 = ((p16 & 0x0008u) >> 3) | ((p16 & 0x0080u) << 1) |
+                           ((p16 & 0x0800u) << 5) | ((p16 & 0x8000u) << 9);
+    return (mag4 ^ (ones4 * 0xFFu)) + ones4;
+}
+
+// Shale v0.8 rk4v4 branchless V nibble unpack: 4 packed 4-bit biased values (q+8 in [0..15]) -> 4 signed int8_t (q in [-8..7]).
+__device__ __forceinline__ uint32_t unpack_rk4_v_4(uint32_t p16) {
+    const uint32_t u4 = (p16 & 0x000Fu) | ((p16 & 0x00F0u) << 4) |
+                        ((p16 & 0x0F00u) << 8) | ((p16 & 0xF000u) << 12);
+    return (u4 & 0x07070707u) | ((~u4 & 0x08080808u) * 0x1Fu);
+}
+
 struct UvaQsaDecParams {
     const int8_t* hKc;
     const uint16_t* hKs;
@@ -127,14 +145,16 @@ struct UvaQsaDecParams {
     const uint16_t* cKs;
     const int8_t* cVc;
     const uint16_t* cVs;
-    size_t h_kv_stride;
-    size_t h_sc_stride;
+    size_t h_k_kv_stride;
+    size_t h_k_sc_stride;
+    size_t h_v_kv_stride;
+    size_t h_v_sc_stride;
     int ring_mask;
     int hot_margin;
 };
 
 // Vectorized uint4 (LDG.E.128) cooperative load + 4x4 byte transpose of V into s_KV as [BK/16][DT][8 dims][16 keys]
-template <int D, int BK, int NT, bool SPARSE, bool HYBRID_UVA = false>
+template <int D, int BK, int NT, bool SPARSE, bool HYBRID_UVA = false, bool RK4V4 = false>
 __device__ __forceinline__ void load_v_transposed_u4(
     const int8_t* __restrict__ Vc, const uint16_t* __restrict__ Vs,
     size_t kv_stride, size_t sc_stride, int kv_h, int ring,
@@ -143,69 +163,132 @@ __device__ __forceinline__ void load_v_transposed_u4(
     UvaQsaDecParams uva = {}, int hot_lo = 0) {
     constexpr int SB = D / 32;
     constexpr int DT = D / 8;
-    constexpr int N_U4 = D / 16;
-    constexpr int TOTAL_BLOCKS = (BK / 4) * N_U4;
-    for (int bidx = tid; bidx < TOTAL_BLOCKS; bidx += NT) {
-        const int kq  = bidx / N_U4;
-        const int d16 = bidx % N_U4;
-        const int kg  = kq >> 2;
-        const int k4  = (kq & 3) * 4;
-        const int lk0 = kq * 4;
-        uint4 v[4];
+    const int ring_mask = (ring > 0 && (ring & (ring - 1)) == 0) ? (ring - 1) : 0;
+    if constexpr (RK4V4) {
+        constexpr int N_U4 = D / 32;  // 16B = 32 packed 4-bit V elements
+        constexpr int TOTAL_BLOCKS = (BK / 4) * N_U4;
+        for (int bidx = tid; bidx < TOTAL_BLOCKS; bidx += NT) {
+            const int kq  = bidx / N_U4;
+            const int d32 = bidx % N_U4;
+            const int kg  = kq >> 2;
+            const int k4  = (kq & 3) * 4;
+            const int lk0 = kq * 4;
+            uint4 raw[4];
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            int row_idx;
-            if constexpr (SPARSE) {
-                row_idx = s_cell[lk0 + j];
-            } else {
-                const int gk = k0 + lk0 + j;
-                row_idx = (gk < r_end) ? (ring > 0 ? (gk % ring) : gk) : -1;
-            }
-            if (row_idx >= 0) {
-                if constexpr (HYBRID_UVA) {
-                    if (row_idx & 0x40000000) {
-                        const int cr = row_idx & 0x3fffffff;
-                        v[j] = *reinterpret_cast<const uint4*>(uva.cVc + (size_t) cr * uva.h_kv_stride + (size_t) kv_h * D + d16 * 16);
-                    } else if (row_idx >= hot_lo) {
-                        const int rr = row_idx & uva.ring_mask;
-                        v[j] = *reinterpret_cast<const uint4*>(Vc + (size_t) rr * kv_stride + (size_t) kv_h * D + d16 * 16);
+            for (int j = 0; j < 4; ++j) {
+                int row_idx;
+                if constexpr (SPARSE) {
+                    row_idx = s_cell[lk0 + j];
+                } else {
+                    const int gk = k0 + lk0 + j;
+                    row_idx = (gk < r_end) ? (ring_mask ? (gk & ring_mask) : (ring > 0 ? (gk % ring) : gk)) : -1;
+                }
+                if (row_idx >= 0) {
+                    if constexpr (HYBRID_UVA) {
+                        if (row_idx & 0x40000000) {
+                            const int cr = row_idx & 0x3fffffff;
+                            raw[j] = *reinterpret_cast<const uint4*>(uva.cVc + (size_t) cr * uva.h_v_kv_stride + (size_t) kv_h * (D / 2) + d32 * 16);
+                        } else if (row_idx >= hot_lo) {
+                            const int rr = row_idx & uva.ring_mask;
+                            raw[j] = *reinterpret_cast<const uint4*>(Vc + (size_t) rr * kv_stride + (size_t) kv_h * (D / 2) + d32 * 16);
+                        } else {
+                            raw[j] = *reinterpret_cast<const uint4*>(uva.hVc + (size_t) row_idx * uva.h_v_kv_stride + (size_t) kv_h * (D / 2) + d32 * 16);
+                        }
                     } else {
-                        v[j] = *reinterpret_cast<const uint4*>(uva.hVc + (size_t) row_idx * uva.h_kv_stride + (size_t) kv_h * D + d16 * 16);
+                        raw[j] = *reinterpret_cast<const uint4*>(Vc + (size_t) row_idx * kv_stride + (size_t) kv_h * (D / 2) + d32 * 16);
                     }
                 } else {
-                    v[j] = *reinterpret_cast<const uint4*>(Vc + (size_t) row_idx * kv_stride + (size_t) kv_h * D + d16 * 16);
+                    // 0x88888888 unpacks via (nibble - 8) directly to 0x00000000
+                    raw[j] = make_uint4(0x88888888u, 0x88888888u, 0x88888888u, 0x88888888u);
                 }
-            } else {
-                v[j] = make_uint4(0, 0, 0, 0);
             }
+            const int dt0 = d32 * 4;
+            int8_t* dst = s_KV + ((kg * DT + dt0) * 8) * 16 + k4;
+            uint32_t d0, d1, d2, d3;
+            auto emit_u32 = [&](uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, int8_t* out_p) {
+                transpose_4x4_bytes(unpack_rk4_v_4(a0 & 0xFFFFu), unpack_rk4_v_4(a1 & 0xFFFFu),
+                                    unpack_rk4_v_4(a2 & 0xFFFFu), unpack_rk4_v_4(a3 & 0xFFFFu), d0, d1, d2, d3);
+                *reinterpret_cast<uint32_t*>(out_p + 0 * 16) = d0;
+                *reinterpret_cast<uint32_t*>(out_p + 1 * 16) = d1;
+                *reinterpret_cast<uint32_t*>(out_p + 2 * 16) = d2;
+                *reinterpret_cast<uint32_t*>(out_p + 3 * 16) = d3;
+                transpose_4x4_bytes(unpack_rk4_v_4(a0 >> 16), unpack_rk4_v_4(a1 >> 16),
+                                    unpack_rk4_v_4(a2 >> 16), unpack_rk4_v_4(a3 >> 16), d0, d1, d2, d3);
+                *reinterpret_cast<uint32_t*>(out_p + 4 * 16) = d0;
+                *reinterpret_cast<uint32_t*>(out_p + 5 * 16) = d1;
+                *reinterpret_cast<uint32_t*>(out_p + 6 * 16) = d2;
+                *reinterpret_cast<uint32_t*>(out_p + 7 * 16) = d3;
+            };
+            emit_u32(raw[0].x, raw[1].x, raw[2].x, raw[3].x, dst + 0);
+            emit_u32(raw[0].y, raw[1].y, raw[2].y, raw[3].y, dst + 128);
+            emit_u32(raw[0].z, raw[1].z, raw[2].z, raw[3].z, dst + 256);
+            emit_u32(raw[0].w, raw[1].w, raw[2].w, raw[3].w, dst + 384);
         }
-        const int dt0 = d16 * 2;
-        int8_t* dst0 = s_KV + ((kg * DT + dt0) * 8) * 16 + k4;
-        uint32_t d0, d1, d2, d3;
-        transpose_4x4_bytes(v[0].x, v[1].x, v[2].x, v[3].x, d0, d1, d2, d3);
-        *reinterpret_cast<uint32_t*>(dst0 + 0 * 16) = d0;
-        *reinterpret_cast<uint32_t*>(dst0 + 1 * 16) = d1;
-        *reinterpret_cast<uint32_t*>(dst0 + 2 * 16) = d2;
-        *reinterpret_cast<uint32_t*>(dst0 + 3 * 16) = d3;
+    } else {
+        constexpr int N_U4 = D / 16;
+        constexpr int TOTAL_BLOCKS = (BK / 4) * N_U4;
+        for (int bidx = tid; bidx < TOTAL_BLOCKS; bidx += NT) {
+            const int kq  = bidx / N_U4;
+            const int d16 = bidx % N_U4;
+            const int kg  = kq >> 2;
+            const int k4  = (kq & 3) * 4;
+            const int lk0 = kq * 4;
+            uint4 v[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                int row_idx;
+                if constexpr (SPARSE) {
+                    row_idx = s_cell[lk0 + j];
+                } else {
+                    const int gk = k0 + lk0 + j;
+                    row_idx = (gk < r_end) ? (ring_mask ? (gk & ring_mask) : (ring > 0 ? (gk % ring) : gk)) : -1;
+                }
+                if (row_idx >= 0) {
+                    if constexpr (HYBRID_UVA) {
+                        if (row_idx & 0x40000000) {
+                            const int cr = row_idx & 0x3fffffff;
+                            v[j] = *reinterpret_cast<const uint4*>(uva.cVc + (size_t) cr * uva.h_v_kv_stride + (size_t) kv_h * D + d16 * 16);
+                        } else if (row_idx >= hot_lo) {
+                            const int rr = row_idx & uva.ring_mask;
+                            v[j] = *reinterpret_cast<const uint4*>(Vc + (size_t) rr * kv_stride + (size_t) kv_h * D + d16 * 16);
+                        } else {
+                            v[j] = *reinterpret_cast<const uint4*>(uva.hVc + (size_t) row_idx * uva.h_v_kv_stride + (size_t) kv_h * D + d16 * 16);
+                        }
+                    } else {
+                        v[j] = *reinterpret_cast<const uint4*>(Vc + (size_t) row_idx * kv_stride + (size_t) kv_h * D + d16 * 16);
+                    }
+                } else {
+                    v[j] = make_uint4(0, 0, 0, 0);
+                }
+            }
+            const int dt0 = d16 * 2;
+            int8_t* dst0 = s_KV + ((kg * DT + dt0) * 8) * 16 + k4;
+            uint32_t d0, d1, d2, d3;
+            transpose_4x4_bytes(v[0].x, v[1].x, v[2].x, v[3].x, d0, d1, d2, d3);
+            *reinterpret_cast<uint32_t*>(dst0 + 0 * 16) = d0;
+            *reinterpret_cast<uint32_t*>(dst0 + 1 * 16) = d1;
+            *reinterpret_cast<uint32_t*>(dst0 + 2 * 16) = d2;
+            *reinterpret_cast<uint32_t*>(dst0 + 3 * 16) = d3;
 
-        transpose_4x4_bytes(v[0].y, v[1].y, v[2].y, v[3].y, d0, d1, d2, d3);
-        *reinterpret_cast<uint32_t*>(dst0 + 4 * 16) = d0;
-        *reinterpret_cast<uint32_t*>(dst0 + 5 * 16) = d1;
-        *reinterpret_cast<uint32_t*>(dst0 + 6 * 16) = d2;
-        *reinterpret_cast<uint32_t*>(dst0 + 7 * 16) = d3;
+            transpose_4x4_bytes(v[0].y, v[1].y, v[2].y, v[3].y, d0, d1, d2, d3);
+            *reinterpret_cast<uint32_t*>(dst0 + 4 * 16) = d0;
+            *reinterpret_cast<uint32_t*>(dst0 + 5 * 16) = d1;
+            *reinterpret_cast<uint32_t*>(dst0 + 6 * 16) = d2;
+            *reinterpret_cast<uint32_t*>(dst0 + 7 * 16) = d3;
 
-        int8_t* dst1 = dst0 + 128;
-        transpose_4x4_bytes(v[0].z, v[1].z, v[2].z, v[3].z, d0, d1, d2, d3);
-        *reinterpret_cast<uint32_t*>(dst1 + 0 * 16) = d0;
-        *reinterpret_cast<uint32_t*>(dst1 + 1 * 16) = d1;
-        *reinterpret_cast<uint32_t*>(dst1 + 2 * 16) = d2;
-        *reinterpret_cast<uint32_t*>(dst1 + 3 * 16) = d3;
+            int8_t* dst1 = dst0 + 128;
+            transpose_4x4_bytes(v[0].z, v[1].z, v[2].z, v[3].z, d0, d1, d2, d3);
+            *reinterpret_cast<uint32_t*>(dst1 + 0 * 16) = d0;
+            *reinterpret_cast<uint32_t*>(dst1 + 1 * 16) = d1;
+            *reinterpret_cast<uint32_t*>(dst1 + 2 * 16) = d2;
+            *reinterpret_cast<uint32_t*>(dst1 + 3 * 16) = d3;
 
-        transpose_4x4_bytes(v[0].w, v[1].w, v[2].w, v[3].w, d0, d1, d2, d3);
-        *reinterpret_cast<uint32_t*>(dst1 + 4 * 16) = d0;
-        *reinterpret_cast<uint32_t*>(dst1 + 5 * 16) = d1;
-        *reinterpret_cast<uint32_t*>(dst1 + 6 * 16) = d2;
-        *reinterpret_cast<uint32_t*>(dst1 + 7 * 16) = d3;
+            transpose_4x4_bytes(v[0].w, v[1].w, v[2].w, v[3].w, d0, d1, d2, d3);
+            *reinterpret_cast<uint32_t*>(dst1 + 4 * 16) = d0;
+            *reinterpret_cast<uint32_t*>(dst1 + 5 * 16) = d1;
+            *reinterpret_cast<uint32_t*>(dst1 + 6 * 16) = d2;
+            *reinterpret_cast<uint32_t*>(dst1 + 7 * 16) = d3;
+        }
     }
     for (int i = tid; i < BK * SB; i += NT) {
         const int kl = i / SB;
@@ -215,19 +298,19 @@ __device__ __forceinline__ void load_v_transposed_u4(
             row_idx = s_cell[kl];
         } else {
             const int gk = k0 + kl;
-            row_idx = (gk < r_end) ? (ring > 0 ? (gk % ring) : gk) : -1;
+            row_idx = (gk < r_end) ? (ring_mask ? (gk & ring_mask) : (ring > 0 ? (gk % ring) : gk)) : -1;
         }
         float sc_val = 0.0f;
         if (row_idx >= 0) {
             if constexpr (HYBRID_UVA) {
                 if (row_idx & 0x40000000) {
                     const int cr = row_idx & 0x3fffffff;
-                    sc_val = h16_to_f32(uva.cVs[(size_t) cr * uva.h_sc_stride + (size_t) kv_h * SB + sb]);
+                    sc_val = h16_to_f32(uva.cVs[(size_t) cr * uva.h_v_sc_stride + (size_t) kv_h * SB + sb]);
                 } else if (row_idx >= hot_lo) {
                     const int rr = row_idx & uva.ring_mask;
                     sc_val = h16_to_f32(Vs[(size_t) rr * sc_stride + (size_t) kv_h * SB + sb]);
                 } else {
-                    sc_val = h16_to_f32(uva.hVs[(size_t) row_idx * uva.h_sc_stride + (size_t) kv_h * SB + sb]);
+                    sc_val = h16_to_f32(uva.hVs[(size_t) row_idx * uva.h_v_sc_stride + (size_t) kv_h * SB + sb]);
                 }
             } else {
                 sc_val = h16_to_f32(Vs[(size_t) row_idx * sc_stride + (size_t) kv_h * SB + sb]);
@@ -244,18 +327,18 @@ __device__ __forceinline__ void load_v_transposed_u4(
 //   - Supports D in {64, 128, 256}, any gqa_ratio in {1, 2, 4, 8}, exact per-row causal mask
 //   - Register count: ~90 (D=64) / ~128 (D=128) / ~168 (D=256), 0 B STACK, 0 B LOCAL, 0 LDL, 0 STL!
 // ============================================================================
-template <int D, bool SPARSE, bool HYBRID_UVA = false>
+template <int D, bool SPARSE, bool HYBRID_UVA = false, bool RK4V4 = false>
 __global__ void __launch_bounds__(128, (D == 256) ? 3 : 4)
 fdec_int8tc_1tile_kernel(
     const float* __restrict__ Q,
     const int8_t* __restrict__ Kc, const uint16_t* __restrict__ Ks,
     const int8_t* __restrict__ Vc, const uint16_t* __restrict__ Vs,
-    size_t kv_stride, size_t sc_stride,
+    size_t k_kv_stride, size_t k_sc_stride, size_t v_kv_stride, size_t v_sc_stride,
     long long pos, const long long* __restrict__ at,
     const int32_t* __restrict__ sel_ids, int sel_cap, const int32_t* __restrict__ sel_count,
     float* __restrict__ O_part, float* __restrict__ ML_part,
     int M, int n_head, int kv_heads, int G, int n_splits, float scale_log2e, bool whole, int ring,
-    UvaQsaDecParams uva = {}) {
+    int window = 0, UvaQsaDecParams uva = {}) {
     static_assert(D == 64 || D == 128 || D == 256);
     constexpr int SB   = D / 32;
     constexpr int DT   = D / 8;
@@ -283,6 +366,7 @@ fdec_int8tc_1tile_kernel(
     const int qi_sp = blockIdx.z;  // sparse token index (0 for dense)
 
     int total_keys = 0;
+    int k_start = 0;
     int base_pos_i = 0;
     int nq = 0;
     if constexpr (SPARSE) {
@@ -292,11 +376,13 @@ fdec_int8tc_1tile_kernel(
         const long long bp = at ? *at : pos;
         base_pos_i = (int) bp;
         total_keys = base_pos_i + M;
+        if (window > 0 && total_keys > window) k_start = total_keys - window;
         nq = M * G;
     }
 
-    const int keys_per_split = ((total_keys + n_splits - 1) / n_splits + 15) & ~15;
-    const int r_begin = split * keys_per_split;
+    const int n_keys = total_keys - k_start;
+    const int keys_per_split = ((n_keys + n_splits - 1) / n_splits + 15) & ~15;
+    const int r_begin = k_start + split * keys_per_split;
     const int r_end   = min(total_keys, r_begin + keys_per_split);
 
     if (r_begin >= r_end) {
@@ -352,6 +438,7 @@ fdec_int8tc_1tile_kernel(
     const int q_end  = s_qend[g];
     const int src_lo = (lane & ~3) | ((t & 1) * 2);
     const int src_hi = src_lo + 1;
+    const int ring_mask = (ring > 0 && (ring & (ring - 1)) == 0) ? (ring - 1) : 0;
     int hot_lo = 0;
     if constexpr (HYBRID_UVA) {
         const long long cur_pos = at ? *at : pos;
@@ -373,64 +460,135 @@ fdec_int8tc_1tile_kernel(
         }
 
         // ---- Phase 1: Load K[BK, D] (uint4 LDG.E.128) + Ks ----
-        const int total_u4 = (BK * D) >> 4;
-        for (int i = tid; i < total_u4; i += 128) {
-            const int kl = (i << 4) / D;
-            const int d0 = (i << 4) % D;
-            int row_idx;
-            if constexpr (SPARSE) {
-                row_idx = s_cell[kl];
-            } else {
-                const int gk = k0 + kl;
-                row_idx = (gk < r_end) ? (ring > 0 ? (gk % ring) : gk) : -1;
-            }
-            uint4 v;
-            if (row_idx >= 0) {
-                if constexpr (HYBRID_UVA) {
-                    if (row_idx & 0x40000000) {
-                        const int cr = row_idx & 0x3fffffff;
-                        v = *reinterpret_cast<const uint4*>(uva.cKc + (size_t) cr * uva.h_kv_stride + (size_t) kv_h * D + d0);
-                    } else if (row_idx >= hot_lo) {
-                        const int rr = row_idx & uva.ring_mask;
-                        v = *reinterpret_cast<const uint4*>(Kc + (size_t) rr * kv_stride + (size_t) kv_h * D + d0);
+        if constexpr (RK4V4) {
+            constexpr int SB_K = D / 64;
+            const int total_u4 = (BK * (D / 2)) >> 4;
+            for (int i = tid; i < total_u4; i += 128) {
+                const int kl = (i << 5) / D;
+                const int b0 = ((i << 5) % D) >> 1;
+                int row_idx;
+                if constexpr (SPARSE) {
+                    row_idx = s_cell[kl];
+                } else {
+                    const int gk = k0 + kl;
+                    row_idx = (gk < r_end) ? (ring_mask ? (gk & ring_mask) : (ring > 0 ? (gk % ring) : gk)) : -1;
+                }
+                uint4 u0, u1;
+                if (row_idx >= 0) {
+                    uint4 raw;
+                    if constexpr (HYBRID_UVA) {
+                        if (row_idx & 0x40000000) {
+                            const int cr = row_idx & 0x3fffffff;
+                            raw = *reinterpret_cast<const uint4*>(uva.cKc + (size_t) cr * uva.h_k_kv_stride + (size_t) kv_h * (D / 2) + b0);
+                        } else if (row_idx >= hot_lo) {
+                            const int rr = row_idx & uva.ring_mask;
+                            raw = *reinterpret_cast<const uint4*>(Kc + (size_t) rr * k_kv_stride + (size_t) kv_h * (D / 2) + b0);
+                        } else {
+                            raw = *reinterpret_cast<const uint4*>(uva.hKc + (size_t) row_idx * uva.h_k_kv_stride + (size_t) kv_h * (D / 2) + b0);
+                        }
                     } else {
-                        v = *reinterpret_cast<const uint4*>(uva.hKc + (size_t) row_idx * uva.h_kv_stride + (size_t) kv_h * D + d0);
+                        raw = *reinterpret_cast<const uint4*>(Kc + (size_t) row_idx * k_kv_stride + (size_t) kv_h * (D / 2) + b0);
+                    }
+                    u0 = make_uint4(unpack_rk4_k_4(raw.x & 0xFFFFu), unpack_rk4_k_4(raw.x >> 16),
+                                    unpack_rk4_k_4(raw.y & 0xFFFFu), unpack_rk4_k_4(raw.y >> 16));
+                    u1 = make_uint4(unpack_rk4_k_4(raw.z & 0xFFFFu), unpack_rk4_k_4(raw.z >> 16),
+                                    unpack_rk4_k_4(raw.w & 0xFFFFu), unpack_rk4_k_4(raw.w >> 16));
+                } else {
+                    u0 = make_uint4(0, 0, 0, 0);
+                    u1 = make_uint4(0, 0, 0, 0);
+                }
+                reinterpret_cast<uint4*>(s_KV)[2 * i + 0] = u0;
+                reinterpret_cast<uint4*>(s_KV)[2 * i + 1] = u1;
+            }
+            for (int i = tid; i < BK * SB_K; i += 128) {
+                const int kl  = i / SB_K;
+                const int sbk = i % SB_K;
+                int row_idx;
+                if constexpr (SPARSE) {
+                    row_idx = s_cell[kl];
+                } else {
+                    const int gk = k0 + kl;
+                    row_idx = (gk < r_end) ? (ring_mask ? (gk & ring_mask) : (ring > 0 ? (gk % ring) : gk)) : -1;
+                }
+                float sc_val = 0.0f;
+                if (row_idx >= 0) {
+                    if constexpr (HYBRID_UVA) {
+                        if (row_idx & 0x40000000) {
+                            const int cr = row_idx & 0x3fffffff;
+                            sc_val = h16_to_f32(uva.cKs[(size_t) cr * uva.h_k_sc_stride + (size_t) kv_h * SB_K + sbk]);
+                        } else if (row_idx >= hot_lo) {
+                            const int rr = row_idx & uva.ring_mask;
+                            sc_val = h16_to_f32(Ks[(size_t) rr * k_sc_stride + (size_t) kv_h * SB_K + sbk]);
+                        } else {
+                            sc_val = h16_to_f32(uva.hKs[(size_t) row_idx * uva.h_k_sc_stride + (size_t) kv_h * SB_K + sbk]);
+                        }
+                    } else {
+                        sc_val = h16_to_f32(Ks[(size_t) row_idx * k_sc_stride + (size_t) kv_h * SB_K + sbk]);
+                    }
+                }
+                s_KVd[kl][sbk * 2 + 0] = sc_val;
+                s_KVd[kl][sbk * 2 + 1] = sc_val;
+            }
+        } else {
+            const int total_u4 = (BK * D) >> 4;
+            for (int i = tid; i < total_u4; i += 128) {
+                const int kl = (i << 4) / D;
+                const int d0 = (i << 4) % D;
+                int row_idx;
+                if constexpr (SPARSE) {
+                    row_idx = s_cell[kl];
+                } else {
+                    const int gk = k0 + kl;
+                    row_idx = (gk < r_end) ? (ring_mask ? (gk & ring_mask) : (ring > 0 ? (gk % ring) : gk)) : -1;
+                }
+                uint4 v;
+                if (row_idx >= 0) {
+                    if constexpr (HYBRID_UVA) {
+                        if (row_idx & 0x40000000) {
+                            const int cr = row_idx & 0x3fffffff;
+                            v = *reinterpret_cast<const uint4*>(uva.cKc + (size_t) cr * uva.h_k_kv_stride + (size_t) kv_h * D + d0);
+                        } else if (row_idx >= hot_lo) {
+                            const int rr = row_idx & uva.ring_mask;
+                            v = *reinterpret_cast<const uint4*>(Kc + (size_t) rr * k_kv_stride + (size_t) kv_h * D + d0);
+                        } else {
+                            v = *reinterpret_cast<const uint4*>(uva.hKc + (size_t) row_idx * uva.h_k_kv_stride + (size_t) kv_h * D + d0);
+                        }
+                    } else {
+                        v = *reinterpret_cast<const uint4*>(Kc + (size_t) row_idx * k_kv_stride + (size_t) kv_h * D + d0);
                     }
                 } else {
-                    v = *reinterpret_cast<const uint4*>(Kc + (size_t) row_idx * kv_stride + (size_t) kv_h * D + d0);
+                    v = make_uint4(0, 0, 0, 0);
                 }
-            } else {
-                v = make_uint4(0, 0, 0, 0);
+                reinterpret_cast<uint4*>(s_KV)[i] = v;
             }
-            reinterpret_cast<uint4*>(s_KV)[i] = v;
-        }
-        for (int i = tid; i < BK * SB; i += 128) {
-            const int kl = i / SB;
-            const int sb = i % SB;
-            int row_idx;
-            if constexpr (SPARSE) {
-                row_idx = s_cell[kl];
-            } else {
-                const int gk = k0 + kl;
-                row_idx = (gk < r_end) ? (ring > 0 ? (gk % ring) : gk) : -1;
-            }
-            float sc_val = 0.0f;
-            if (row_idx >= 0) {
-                if constexpr (HYBRID_UVA) {
-                    if (row_idx & 0x40000000) {
-                        const int cr = row_idx & 0x3fffffff;
-                        sc_val = h16_to_f32(uva.cKs[(size_t) cr * uva.h_sc_stride + (size_t) kv_h * SB + sb]);
-                    } else if (row_idx >= hot_lo) {
-                        const int rr = row_idx & uva.ring_mask;
-                        sc_val = h16_to_f32(Ks[(size_t) rr * sc_stride + (size_t) kv_h * SB + sb]);
-                    } else {
-                        sc_val = h16_to_f32(uva.hKs[(size_t) row_idx * uva.h_sc_stride + (size_t) kv_h * SB + sb]);
-                    }
+            for (int i = tid; i < BK * SB; i += 128) {
+                const int kl = i / SB;
+                const int sb = i % SB;
+                int row_idx;
+                if constexpr (SPARSE) {
+                    row_idx = s_cell[kl];
                 } else {
-                    sc_val = h16_to_f32(Ks[(size_t) row_idx * sc_stride + (size_t) kv_h * SB + sb]);
+                    const int gk = k0 + kl;
+                    row_idx = (gk < r_end) ? (ring_mask ? (gk & ring_mask) : (ring > 0 ? (gk % ring) : gk)) : -1;
                 }
+                float sc_val = 0.0f;
+                if (row_idx >= 0) {
+                    if constexpr (HYBRID_UVA) {
+                        if (row_idx & 0x40000000) {
+                            const int cr = row_idx & 0x3fffffff;
+                            sc_val = h16_to_f32(uva.cKs[(size_t) cr * uva.h_k_sc_stride + (size_t) kv_h * SB + sb]);
+                        } else if (row_idx >= hot_lo) {
+                            const int rr = row_idx & uva.ring_mask;
+                            sc_val = h16_to_f32(Ks[(size_t) rr * k_sc_stride + (size_t) kv_h * SB + sb]);
+                        } else {
+                            sc_val = h16_to_f32(uva.hKs[(size_t) row_idx * uva.h_k_sc_stride + (size_t) kv_h * SB + sb]);
+                        }
+                    } else {
+                        sc_val = h16_to_f32(Ks[(size_t) row_idx * k_sc_stride + (size_t) kv_h * SB + sb]);
+                    }
+                }
+                s_KVd[kl][sb] = sc_val;
             }
-            s_KVd[kl][sb] = sc_val;
         }
         __syncthreads();
 
@@ -500,7 +658,7 @@ fdec_int8tc_1tile_kernel(
 
         // ---- Phase 4: Vectorized uint4 (LDG.E.128) Load & Transpose V ----
         __syncthreads();
-        load_v_transposed_u4<D, BK, 128, SPARSE, HYBRID_UVA>(Vc, Vs, kv_stride, sc_stride, kv_h, ring, s_cell, k0, r_end, s_KV, s_KVd, tid, uva, hot_lo);
+        load_v_transposed_u4<D, BK, 128, SPARSE, HYBRID_UVA, RK4V4>(Vc, Vs, v_kv_stride, v_sc_stride, kv_h, ring, s_cell, k0, r_end, s_KV, s_KVd, tid, uva, hot_lo);
         __syncthreads();
 
         // ---- Phase 5: PV via ldmatrix.x4 + native u8*s8 mma.m8n8k16 ----
@@ -599,16 +757,17 @@ fdec_int8tc_1tile_kernel(
 //   - D=128/64: D_WARPS = 1 -> 4 warps (128 threads), o_acc <= 32 regs!
 //   - SMEM <= 30.2 KiB -> 2 CTAs/SM, ~110-128 regs, STRICT 0 B STACK && 0 B LOCAL && 0 LDL && 0 STL!
 // ============================================================================
-template <int D>
+template <int D, bool RK4V4 = false>
 __global__ void __launch_bounds__((D == 256) ? 256 : 128, (D == 64) ? 4 : 2)
 fdec_int8tc_multi_dense_kernel(
     const float* __restrict__ Q,
     const int8_t* __restrict__ Kc, const uint16_t* __restrict__ Ks,
     const int8_t* __restrict__ Vc, const uint16_t* __restrict__ Vs,
-    size_t kv_stride, size_t sc_stride,
+    size_t k_kv_stride, size_t k_sc_stride, size_t v_kv_stride, size_t v_sc_stride,
     long long pos, const long long* __restrict__ at,
     float* __restrict__ O_part, float* __restrict__ ML_part,
-    int M, int n_head, int kv_heads, int G, int n_splits, float scale_log2e, bool whole, int ring) {
+    int M, int n_head, int kv_heads, int G, int n_splits, float scale_log2e, bool whole, int ring,
+    int window = 0) {
     static_assert(D == 64 || D == 128 || D == 256);
     constexpr int Q_CTA   = 32;                    // 4 tiles of 8 Q rows
     constexpr int QTILES  = 4;
@@ -649,9 +808,11 @@ fdec_int8tc_multi_dense_kernel(
     const long long bp = at ? *at : pos;
     const int base_pos_i = (int) bp;
     const int total_keys = base_pos_i + M;
+    const int k_start = (window > 0 && total_keys > window) ? (total_keys - window) : 0;
+    const int n_keys = total_keys - k_start;
 
-    const int keys_per_split = ((total_keys + n_splits - 1) / n_splits + 31) & ~31;
-    const int r_begin = split * keys_per_split;
+    const int keys_per_split = ((n_keys + n_splits - 1) / n_splits + 31) & ~31;
+    const int r_begin = k_start + split * keys_per_split;
     const int r_end   = min(total_keys, r_begin + keys_per_split);
 
     if (r_begin >= r_end) {
@@ -710,26 +871,60 @@ fdec_int8tc_multi_dense_kernel(
     const int src_hi  = src_lo + 1;
     const int kl01    = ((lane >> 4) * 8) + (lane & 7);
     const int kh_ld   = ((lane >> 3) & 1) * 16;
+    const int ring_mask = (ring > 0 && (ring & (ring - 1)) == 0) ? (ring - 1) : 0;
 
     for (int k0 = r_begin; k0 < r_end; k0 += BK) {
         // ---- Phase 1: Load K[32, D] (uint4 LDG.E.128) + Ks ----
-        const int total_u4 = (BK * D) >> 4;
-        for (int i = tid; i < total_u4; i += NT) {
-            const int kl = (i << 4) / D;
-            const int d0 = (i << 4) % D;
-            const int gk = k0 + kl;
-            const int row_idx = (gk < r_end) ? (ring > 0 ? (gk % ring) : gk) : -1;
-            const uint4 v = (row_idx >= 0)
-                ? *reinterpret_cast<const uint4*>(Kc + (size_t) row_idx * kv_stride + (size_t) kv_h * D + d0)
-                : make_uint4(0, 0, 0, 0);
-            reinterpret_cast<uint4*>(s_KV)[i] = v;
-        }
-        for (int i = tid; i < BK * SB; i += NT) {
-            const int kl = i / SB;
-            const int sb = i % SB;
-            const int gk = k0 + kl;
-            const int row_idx = (gk < r_end) ? (ring > 0 ? (gk % ring) : gk) : -1;
-            s_KVd[kl][sb] = (row_idx >= 0) ? h16_to_f32(Ks[(size_t) row_idx * sc_stride + (size_t) kv_h * SB + sb]) : 0.0f;
+        if constexpr (RK4V4) {
+            constexpr int SB_K = D / 64;
+            const int total_u4 = (BK * (D / 2)) >> 4;
+            for (int i = tid; i < total_u4; i += NT) {
+                const int kl = (i << 5) / D;
+                const int b0 = ((i << 5) % D) >> 1;
+                const int gk = k0 + kl;
+                const int row_idx = (gk < r_end) ? (ring_mask ? (gk & ring_mask) : (ring > 0 ? (gk % ring) : gk)) : -1;
+                uint4 u0, u1;
+                if (row_idx >= 0) {
+                    const uint4 raw = *reinterpret_cast<const uint4*>(Kc + (size_t) row_idx * k_kv_stride + (size_t) kv_h * (D / 2) + b0);
+                    u0 = make_uint4(unpack_rk4_k_4(raw.x & 0xFFFFu), unpack_rk4_k_4(raw.x >> 16),
+                                    unpack_rk4_k_4(raw.y & 0xFFFFu), unpack_rk4_k_4(raw.y >> 16));
+                    u1 = make_uint4(unpack_rk4_k_4(raw.z & 0xFFFFu), unpack_rk4_k_4(raw.z >> 16),
+                                    unpack_rk4_k_4(raw.w & 0xFFFFu), unpack_rk4_k_4(raw.w >> 16));
+                } else {
+                    u0 = make_uint4(0, 0, 0, 0);
+                    u1 = make_uint4(0, 0, 0, 0);
+                }
+                reinterpret_cast<uint4*>(s_KV)[2 * i + 0] = u0;
+                reinterpret_cast<uint4*>(s_KV)[2 * i + 1] = u1;
+            }
+            for (int i = tid; i < BK * SB_K; i += NT) {
+                const int kl  = i / SB_K;
+                const int sbk = i % SB_K;
+                const int gk = k0 + kl;
+                const int row_idx = (gk < r_end) ? (ring_mask ? (gk & ring_mask) : (ring > 0 ? (gk % ring) : gk)) : -1;
+                const float sc_val = (row_idx >= 0) ? h16_to_f32(Ks[(size_t) row_idx * k_sc_stride + (size_t) kv_h * SB_K + sbk]) : 0.0f;
+                s_KVd[kl][sbk * 2 + 0] = sc_val;
+                s_KVd[kl][sbk * 2 + 1] = sc_val;
+            }
+        } else {
+            const int total_u4 = (BK * D) >> 4;
+            for (int i = tid; i < total_u4; i += NT) {
+                const int kl = (i << 4) / D;
+                const int d0 = (i << 4) % D;
+                const int gk = k0 + kl;
+                const int row_idx = (gk < r_end) ? (ring_mask ? (gk & ring_mask) : (ring > 0 ? (gk % ring) : gk)) : -1;
+                const uint4 v = (row_idx >= 0)
+                    ? *reinterpret_cast<const uint4*>(Kc + (size_t) row_idx * k_kv_stride + (size_t) kv_h * D + d0)
+                    : make_uint4(0, 0, 0, 0);
+                reinterpret_cast<uint4*>(s_KV)[i] = v;
+            }
+            for (int i = tid; i < BK * SB; i += NT) {
+                const int kl = i / SB;
+                const int sb = i % SB;
+                const int gk = k0 + kl;
+                const int row_idx = (gk < r_end) ? (ring_mask ? (gk & ring_mask) : (ring > 0 ? (gk % ring) : gk)) : -1;
+                s_KVd[kl][sb] = (row_idx >= 0) ? h16_to_f32(Ks[(size_t) row_idx * k_sc_stride + (size_t) kv_h * SB + sb]) : 0.0f;
+            }
         }
         __syncthreads();
 
@@ -824,7 +1019,7 @@ fdec_int8tc_multi_dense_kernel(
                 }
             }
             // Both dh=0 and dh=1 load V into s_KV (disjoint from s_S!), sharing one single barrier!
-            load_v_transposed_u4<D, BK, NT, false>(Vc, Vs, kv_stride, sc_stride, kv_h, ring, nullptr, k0, r_end, s_KV, s_KVd, tid);
+            load_v_transposed_u4<D, BK, NT, false, false, RK4V4>(Vc, Vs, v_kv_stride, v_sc_stride, kv_h, ring, nullptr, k0, r_end, s_KV, s_KVd, tid);
             __syncthreads();
             if (dh == 1) {
                 const float alpha = s_alpha[qt][g];
@@ -872,7 +1067,7 @@ fdec_int8tc_multi_dense_kernel(
                 }
             }
             __syncthreads();
-            load_v_transposed_u4<D, BK, NT, false>(Vc, Vs, kv_stride, sc_stride, kv_h, ring, nullptr, k0, r_end, s_KV, s_KVd, tid);
+            load_v_transposed_u4<D, BK, NT, false, false, RK4V4>(Vc, Vs, v_kv_stride, v_sc_stride, kv_h, ring, nullptr, k0, r_end, s_KV, s_KVd, tid);
             __syncthreads();
         }
 
@@ -1050,10 +1245,16 @@ void configure_carveout_if_not_capturing(cudaStream_t s) {
     if (cudaStreamIsCapturing(s, &st) == cudaSuccess && st != cudaStreamCaptureStatusNone) return;
     static std::once_flag flag;
     std::call_once(flag, []() {
-        cudaFuncSetAttribute(fdec_int8tc_1tile_kernel<D, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        cudaFuncSetAttribute(fdec_int8tc_1tile_kernel<D, true, false>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        cudaFuncSetAttribute(fdec_int8tc_1tile_kernel<D, true, true>,   cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        cudaFuncSetAttribute(fdec_int8tc_multi_dense_kernel<D>,         cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(fdec_int8tc_1tile_kernel<D, false, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(fdec_int8tc_1tile_kernel<D, true, false, false>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(fdec_int8tc_1tile_kernel<D, true, true, false>,   cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(fdec_int8tc_multi_dense_kernel<D, false>,         cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        if constexpr (D == 256) {
+            cudaFuncSetAttribute(fdec_int8tc_1tile_kernel<D, false, false, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(fdec_int8tc_1tile_kernel<D, true, false, true>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(fdec_int8tc_1tile_kernel<D, true, true, true>,   cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(fdec_int8tc_multi_dense_kernel<D, true>,         cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        }
         cudaGetLastError();
         configured = true;
     });
@@ -1067,33 +1268,39 @@ void ck_launch(const char* what) {
     }
 }
 
-template <int D>
+template <int D, bool RK4V4 = false>
 bool launch_dense_dim(const float* q, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n,
                       const long long* at, int room, float* out,
                       int n_head, int kv_heads, int G, float scale,
                       float* scratch, size_t scratch_floats, cudaStream_t s,
                       bool whole, float* ml_out, int ring,
-                      void* q8_out, const float* gate_qg) {
+                      void* q8_out, const float* gate_qg, int window) {
     configure_carveout_if_not_capturing<D>(s);
     const int nq = n * G;
-    const size_t kv_stride = kq8.rs ? kq8.rs : (size_t) kv_heads * D;
-    const size_t sc_stride = kq8.ss ? kq8.ss : (kv_stride >> 5);
+    const size_t k_kv_stride = kq8.rs ? kq8.rs : (RK4V4 ? (size_t) kv_heads * (D / 2) : (size_t) kv_heads * D);
+    const size_t k_sc_stride = kq8.ss ? kq8.ss : (RK4V4 ? (size_t) kv_heads * (D / 64) : (k_kv_stride >> 5));
+    const size_t v_kv_stride = vq8.rs ? vq8.rs : (RK4V4 ? (size_t) kv_heads * (D / 2) : (size_t) kv_heads * D);
+    const size_t v_sc_stride = vq8.ss ? vq8.ss : (RK4V4 ? (size_t) kv_heads * (D / 32) : (v_kv_stride >> 5));
     const int d6b = fdec_d6b_v05_mask();
     const bool split_opt = (d6b & 2) != 0;
     const bool fuse_q8   = (d6b & 4) != 0 && q8_out != nullptr && !ml_out;
     // Use actual pos+n when known; in Whole-Trunk Graph (at != nullptr) dense path typically covers <= 2048 keys
     // (QSA takes over > 2048) or up to room for pure-dense models.
     const int cur_rows = std::max(1, (int) (pos + n));
-    const int est_rows = at
+    int est_rows = at
         ? (split_opt ? std::max(cur_rows, std::min(std::max(512, room), 4096))
                      : std::min(std::max(cur_rows, 512), std::max(512, room)))
         : cur_rows;
+    if (window > 0) {
+        est_rows = at ? std::min(window, std::max(cur_rows, std::max(512, room)))
+                      : std::min(cur_rows, window);
+    }
     const size_t per_split_floats = (size_t) n * n_head * (size_t) (D + 2);
     const size_t budget = std::min(scratch_floats, (size_t) kMaxSplitBudgetFloats);
     const int max_splits_mem = (int) (budget / per_split_floats);
     if (max_splits_mem < 1) return false;
 
-    const float scale_log2e = scale * kLog2E;
+    const float scale_log2e = RK4V4 ? (scale * kLog2E * kRk4KScale) : (scale * kLog2E);
 
     auto launch_reduce = [&](float* O_part, float* ML_part, int n_splits) {
         if (fuse_q8) {
@@ -1117,12 +1324,12 @@ bool launch_dense_dim(const float* q, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n,
         const int n_splits = std::max(1, std::min({max_splits_mem, std::max(1, target_ctas / kv_heads), max_by_len, cap_short}));
         float* O_part  = scratch;
         float* ML_part = scratch + (size_t) n_splits * n * n_head * D;
-        fdec_int8tc_1tile_kernel<D, false><<<dim3(n_splits, kv_heads, 1), 128, 0, s>>>(
-            q, kq8.codes, kq8.scales, vq8.codes, vq8.scales, kv_stride, sc_stride,
+        fdec_int8tc_1tile_kernel<D, false, false, RK4V4><<<dim3(n_splits, kv_heads, 1), 128, 0, s>>>(
+            q, kq8.codes, kq8.scales, vq8.codes, vq8.scales, k_kv_stride, k_sc_stride, v_kv_stride, v_sc_stride,
             (long long) pos, at, nullptr, 0, nullptr,
-            O_part, ML_part, n, n_head, kv_heads, G, n_splits, scale_log2e, whole, ring);
+            O_part, ML_part, n, n_head, kv_heads, G, n_splits, scale_log2e, whole, ring, window);
         launch_reduce(O_part, ML_part, n_splits);
-        ck_launch("dense_1tile");
+        ck_launch(RK4V4 ? "dense_1tile_rk4v4" : "dense_1tile");
         return true;
     } else {
         const int q_blks = (nq + 31) / 32;
@@ -1144,16 +1351,16 @@ bool launch_dense_dim(const float* q, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n,
         constexpr int NT = (D == 256) ? 256 : 128;
         float* O_part  = scratch;
         float* ML_part = scratch + (size_t) n_splits * n * n_head * D;
-        fdec_int8tc_multi_dense_kernel<D><<<dim3(n_splits, kv_heads, q_blks), NT, 0, s>>>(
-            q, kq8.codes, kq8.scales, vq8.codes, vq8.scales, kv_stride, sc_stride,
-            (long long) pos, at, O_part, ML_part, n, n_head, kv_heads, G, n_splits, scale_log2e, whole, ring);
+        fdec_int8tc_multi_dense_kernel<D, RK4V4><<<dim3(n_splits, kv_heads, q_blks), NT, 0, s>>>(
+            q, kq8.codes, kq8.scales, vq8.codes, vq8.scales, k_kv_stride, k_sc_stride, v_kv_stride, v_sc_stride,
+            (long long) pos, at, O_part, ML_part, n, n_head, kv_heads, G, n_splits, scale_log2e, whole, ring, window);
         launch_reduce(O_part, ML_part, n_splits);
-        ck_launch("dense_multi");
+        ck_launch(RK4V4 ? "dense_multi_rk4v4" : "dense_multi");
         return true;
     }
 }
 
-template <int D>
+template <int D, bool RK4V4 = false>
 bool launch_sparse_dim(const float* q, Kvq8 kq8, Kvq8 vq8,
                        const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                        float* out, float* scratch, size_t scratch_floats,
@@ -1162,8 +1369,10 @@ bool launch_sparse_dim(const float* q, Kvq8 kq8, Kvq8 vq8,
                        int64_t pos, const long long* at, int hot_margin,
                        void* q8_out, const float* gate_qg) {
     configure_carveout_if_not_capturing<D>(s);
-    const size_t kv_stride = kq8.rs ? kq8.rs : (size_t) kv_heads * D;
-    const size_t sc_stride = kq8.ss ? kq8.ss : (kv_stride >> 5);
+    const size_t k_kv_stride = kq8.rs ? kq8.rs : (RK4V4 ? (size_t) kv_heads * (D / 2) : (size_t) kv_heads * D);
+    const size_t k_sc_stride = kq8.ss ? kq8.ss : (RK4V4 ? (size_t) kv_heads * (D / 64) : (k_kv_stride >> 5));
+    const size_t v_kv_stride = vq8.rs ? vq8.rs : (RK4V4 ? (size_t) kv_heads * (D / 2) : (size_t) kv_heads * D);
+    const size_t v_sc_stride = vq8.ss ? vq8.ss : (RK4V4 ? (size_t) kv_heads * (D / 32) : (v_kv_stride >> 5));
     const size_t per_split_floats = (size_t) rows * n_head * (size_t) (D + 2);
     const size_t budget = std::min(scratch_floats, (size_t) kMaxSplitBudgetFloats);
     const int max_splits_mem = (int) (budget / per_split_floats);
@@ -1173,27 +1382,29 @@ bool launch_sparse_dim(const float* q, Kvq8 kq8, Kvq8 vq8,
     const int denom = std::max(1, kv_heads * rows);
     const int max_by_cap = std::max(1, sel_cap / 128);  // >= 2 BK=64 iterations per CTA
     const int n_splits = std::max(1, std::min({max_splits_mem, std::max(4, target_ctas / denom), max_by_cap, 16}));
-    const float scale_log2e = scale * kLog2E;
+    const float scale_log2e = RK4V4 ? (scale * kLog2E * kRk4KScale) : (scale * kLog2E);
 
     const bool hybrid_uva = (kq8.h_codes && kq8.h_scales && vq8.h_codes && vq8.h_scales &&
                              ring > 0 && (ring & (ring - 1)) == 0);
     float* O_part  = scratch;
     float* ML_part = scratch + (size_t) n_splits * rows * n_head * D;
     if (hybrid_uva) {
-        const size_t h_kv_stride = kq8.h_rs ? kq8.h_rs : (size_t) kv_heads * D;
-        const size_t h_sc_stride = kq8.h_ss ? kq8.h_ss : (h_kv_stride >> 5);
+        const size_t h_k_kv_stride = kq8.h_rs ? kq8.h_rs : (RK4V4 ? (size_t) kv_heads * (D / 2) : (size_t) kv_heads * D);
+        const size_t h_k_sc_stride = kq8.h_ss ? kq8.h_ss : (RK4V4 ? (size_t) kv_heads * (D / 64) : (h_k_kv_stride >> 5));
+        const size_t h_v_kv_stride = vq8.h_rs ? vq8.h_rs : (RK4V4 ? (size_t) kv_heads * (D / 2) : (size_t) kv_heads * D);
+        const size_t h_v_sc_stride = vq8.h_ss ? vq8.h_ss : (RK4V4 ? (size_t) kv_heads * (D / 32) : (h_v_kv_stride >> 5));
         const UvaQsaDecParams uva{
             kq8.h_codes, kq8.h_scales, vq8.h_codes, vq8.h_scales,
             kq8.c_codes, kq8.c_scales, vq8.c_codes, vq8.c_scales,
-            h_kv_stride, h_sc_stride, ring - 1, std::max(16, hot_margin)
+            h_k_kv_stride, h_k_sc_stride, h_v_kv_stride, h_v_sc_stride, ring - 1, std::max(16, hot_margin)
         };
-        fdec_int8tc_1tile_kernel<D, true, true><<<dim3(n_splits, kv_heads, rows), 128, 0, s>>>(
-            q, kq8.codes, kq8.scales, vq8.codes, vq8.scales, kv_stride, sc_stride,
+        fdec_int8tc_1tile_kernel<D, true, true, RK4V4><<<dim3(n_splits, kv_heads, rows), 128, 0, s>>>(
+            q, kq8.codes, kq8.scales, vq8.codes, vq8.scales, k_kv_stride, k_sc_stride, v_kv_stride, v_sc_stride,
             (long long) pos, at, sel_ids, sel_cap, sel_count,
-            O_part, ML_part, rows, n_head, kv_heads, G, n_splits, scale_log2e, true, ring, uva);
+            O_part, ML_part, rows, n_head, kv_heads, G, n_splits, scale_log2e, true, ring, 0, uva);
     } else {
-        fdec_int8tc_1tile_kernel<D, true, false><<<dim3(n_splits, kv_heads, rows), 128, 0, s>>>(
-            q, kq8.codes, kq8.scales, vq8.codes, vq8.scales, kv_stride, sc_stride,
+        fdec_int8tc_1tile_kernel<D, true, false, RK4V4><<<dim3(n_splits, kv_heads, rows), 128, 0, s>>>(
+            q, kq8.codes, kq8.scales, vq8.codes, vq8.scales, k_kv_stride, k_sc_stride, v_kv_stride, v_sc_stride,
             0, nullptr, sel_ids, sel_cap, sel_count,
             O_part, ML_part, rows, n_head, kv_heads, G, n_splits, scale_log2e, true, ring);
     }
@@ -1209,7 +1420,7 @@ bool launch_sparse_dim(const float* q, Kvq8 kq8, Kvq8 vq8,
     } else {
         fdec_int8tc_reduce_kernel<D><<<dim3(n_head, rows), D, 0, s>>>(O_part, ML_part, out, nullptr, rows, n_head, n_splits);
     }
-    ck_launch("sparse_qsa");
+    ck_launch(RK4V4 ? "sparse_qsa_rk4v4" : "sparse_qsa");
     return true;
 }
 
@@ -1241,23 +1452,56 @@ bool fdec_q8_int8tc_sm75(const float* q, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n,
                          int dim, int n_head, int kv_heads, float scale,
                          float* scratch, size_t scratch_floats, void* stream,
                          bool whole, float* ml_out, int ring,
-                         void* q8_out, const float* gate_qg) {
+                         void* q8_out, const float* gate_qg, int window) {
     if (!fdec_int8tc_available()) return false;
     if (!q || !kq8.codes || !kq8.scales || !vq8.codes || !vq8.scales || (!out && !q8_out) || !scratch) return false;
-    if (n <= 0 || n > 8 || kv_heads <= 0 || n_head <= 0 || (n_head % kv_heads) != 0) return false;
+    if (n <= 0 || (n > 8 && (window <= 0 || at != nullptr)) || kv_heads <= 0 || n_head <= 0 || (n_head % kv_heads) != 0) return false;
     if (kq8.rs != vq8.rs || kq8.ss != vq8.ss) return false;
     const int G = n_head / kv_heads;
     if (G != 1 && G != 2 && G != 4 && G != 8) return false;
     if (!at && pos + n <= 0) return false;
     const int64_t eff_len = at ? (int64_t) room : (pos + n);
-    if (n == 1 && eff_len <= 2048) return false;
+    if (window <= 0 && n == 1 && eff_len <= 2048) return false;
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
-    switch (dim) {
-        case 64:  return launch_dense_dim<64> (q, kq8, vq8, pos, n, at, room, out, n_head, kv_heads, G, scale, scratch, scratch_floats, s, whole, ml_out, ring, q8_out, gate_qg);
-        case 128: return launch_dense_dim<128>(q, kq8, vq8, pos, n, at, room, out, n_head, kv_heads, G, scale, scratch, scratch_floats, s, whole, ml_out, ring, q8_out, gate_qg);
-        case 256: return launch_dense_dim<256>(q, kq8, vq8, pos, n, at, room, out, n_head, kv_heads, G, scale, scratch, scratch_floats, s, whole, ml_out, ring, q8_out, gate_qg);
-        default:  return false;
+    auto dispatch_dim = [&](const float* q_p, int64_t p_i, int m_i, float* o_p, float* ml_p,
+                            void* q8_p, const float* g_p, int win_i) -> bool {
+        switch (dim) {
+            case 64:  return launch_dense_dim<64> (q_p, kq8, vq8, p_i, m_i, at, room, o_p, n_head, kv_heads, G, scale, scratch, scratch_floats, s, whole, ml_p, ring, q8_p, g_p, win_i);
+            case 128: return launch_dense_dim<128>(q_p, kq8, vq8, p_i, m_i, at, room, o_p, n_head, kv_heads, G, scale, scratch, scratch_floats, s, whole, ml_p, ring, q8_p, g_p, win_i);
+            case 256: return launch_dense_dim<256>(q_p, kq8, vq8, p_i, m_i, at, room, o_p, n_head, kv_heads, G, scale, scratch, scratch_floats, s, whole, ml_p, ring, q8_p, g_p, win_i);
+            default:  return false;
+        }
+    };
+    if (n <= 8 || at != nullptr) {
+        return dispatch_dim(q, pos, n, out, ml_out, q8_out, gate_qg, window);
     }
+    if (dim != 64 && dim != 128 && dim != 256) return false;
+    const size_t row_floats = (size_t) n_head * (size_t) (dim + 2);
+    const size_t budget = std::min(scratch_floats, (size_t) kMaxSplitBudgetFloats);
+    const int max_n = (int) (budget / row_floats);
+    if (max_n < 1) return false;
+    const size_t q8_row_bytes = (size_t) (n_head * (dim / 32)) * sizeof(FdecQ81Block);
+    for (int off = 0; off < n; off += max_n) {
+        const int step = std::min(max_n, n - off);
+        const int64_t chunk_pos = whole ? (pos + (n - step)) : (pos + off);
+        int eff_win = window;
+        if (ring > 0 && window > 0 && (pos + n) > ring) {
+            const int64_t oldest_valid = (pos + n) - ring;
+            const int64_t avail = (chunk_pos + step) - oldest_valid;
+            if (avail < 1) return false;
+            if (avail < eff_win) eff_win = (int) avail;
+        }
+        if (!dispatch_dim(
+                q + (size_t) off * (size_t) n_head * (size_t) dim,
+                chunk_pos, step,
+                out ? (out + (size_t) off * (size_t) n_head * (size_t) dim) : nullptr,
+                ml_out ? (ml_out + (size_t) off * (size_t) n_head * 2u) : nullptr,
+                q8_out ? (void*) ((uint8_t*) q8_out + (size_t) off * q8_row_bytes) : nullptr,
+                gate_qg ? (gate_qg + (size_t) off * (size_t) n_head * (size_t) (2 * dim)) : nullptr,
+                eff_win))
+            return false;
+    }
+    return true;
 }
 
 bool fdec_qsa_q8_int8tc_sm75(const float* q, Kvq8 kq8, Kvq8 vq8,
@@ -1283,6 +1527,71 @@ bool fdec_qsa_q8_int8tc_sm75(const float* q, Kvq8 kq8, Kvq8 vq8,
     }
 }
 
+bool fdec_rk4v4_int8tc_sm75(const float* q, Kvq8 kq, Kvq8 vq, int64_t pos, int n,
+                            const long long* at, int room, float* out,
+                            int dim, int n_head, int kv_heads, float scale,
+                            float* scratch, size_t scratch_floats, void* stream,
+                            bool whole, float* ml_out, int ring,
+                            void* q8_out, const float* gate_qg, int window) {
+    if (!fdec_int8tc_available()) return false;
+    if (dim != 256) return false;
+    if (!q || !kq.codes || !kq.scales || !vq.codes || !vq.scales || (!out && !q8_out) || !scratch) return false;
+    if (n <= 0 || kv_heads <= 0 || n_head <= 0 || (n_head % kv_heads) != 0) return false;
+    const int G = n_head / kv_heads;
+    if (G != 1 && G != 2 && G != 4 && G != 8) return false;
+    if (!at && pos + n <= 0) return false;
+    const cudaStream_t s = static_cast<cudaStream_t>(stream);
+    const size_t row_floats = (size_t) n_head * (size_t) (256 + 2);
+    const size_t budget = std::min(scratch_floats, (size_t) kMaxSplitBudgetFloats);
+    const int max_n = (int) (budget / row_floats);
+    if (max_n < 1) return false;
+    if (n <= max_n || at != nullptr) {
+        return launch_dense_dim<256, true>(q, kq, vq, pos, n, at, room, out, n_head, kv_heads, G, scale,
+                                           scratch, scratch_floats, s, whole, ml_out, ring, q8_out, gate_qg, window);
+    }
+    const size_t q8_row_bytes = (size_t) (n_head * (256 / 32)) * sizeof(FdecQ81Block);
+    for (int off = 0; off < n; off += max_n) {
+        const int step = std::min(max_n, n - off);
+        const int64_t chunk_pos = whole ? (pos + (n - step)) : (pos + off);
+        int eff_win = window;
+        if (ring > 0 && window > 0 && (pos + n) > ring) {
+            const int64_t oldest_valid = (pos + n) - ring;
+            const int64_t avail = (chunk_pos + step) - oldest_valid;
+            if (avail < 1) return false;
+            if (avail < eff_win) eff_win = (int) avail;
+        }
+        if (!launch_dense_dim<256, true>(
+                q + (size_t) off * (size_t) n_head * 256u, kq, vq,
+                chunk_pos, step, nullptr, room,
+                out ? (out + (size_t) off * (size_t) n_head * 256u) : nullptr,
+                n_head, kv_heads, G, scale, scratch, scratch_floats, s,
+                whole, ml_out ? (ml_out + (size_t) off * (size_t) n_head * 2u) : nullptr, ring,
+                q8_out ? (void*) ((uint8_t*) q8_out + (size_t) off * q8_row_bytes) : nullptr,
+                gate_qg ? (gate_qg + (size_t) off * (size_t) n_head * 512u) : nullptr,
+                eff_win))
+            return false;
+    }
+    return true;
+}
+
+bool fdec_qsa_rk4v4_int8tc_sm75(const float* q, Kvq8 kq, Kvq8 vq,
+                                const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                                float* out, float* scratch, size_t scratch_floats,
+                                int dim, int n_head, int kv_heads, int rows, float scale,
+                                int ring, void* stream,
+                                int64_t pos, const long long* at, int hot_margin,
+                                void* q8_out, const float* gate_qg) {
+    if (!fdec_int8tc_available()) return false;
+    if (dim != 256) return false;
+    if (!q || !kq.codes || !kq.scales || !vq.codes || !vq.scales || !sel_ids || !sel_count || (!out && !q8_out) || !scratch) return false;
+    if (rows <= 0 || rows > 16 || sel_cap <= 0 || kv_heads <= 0 || n_head <= 0 || (n_head % kv_heads) != 0) return false;
+    const int G = n_head / kv_heads;
+    if (G != 1 && G != 2 && G != 4 && G != 8) return false;
+    const cudaStream_t s = static_cast<cudaStream_t>(stream);
+    return launch_sparse_dim<256, true>(q, kq, vq, sel_ids, sel_cap, sel_count, out, scratch, scratch_floats,
+                                        n_head, kv_heads, G, rows, scale, ring, s, pos, at, hot_margin, q8_out, gate_qg);
+}
+
 }  // namespace strata::poly
 
 #else  // HIP / Metal
@@ -1291,10 +1600,15 @@ namespace strata::poly {
 bool fdec_int8tc_enabled() { return false; }
 bool fdec_int8tc_available() { return false; }
 bool fdec_q8_int8tc_sm75(const float*, Kvq8, Kvq8, int64_t, int, const long long*, int, float*,
-                         int, int, int, float, float*, size_t, void*, bool, float*, int, void*, const float*) { return false; }
+                         int, int, int, float, float*, size_t, void*, bool, float*, int, void*, const float*, int) { return false; }
 bool fdec_qsa_q8_int8tc_sm75(const float*, Kvq8, Kvq8, const int32_t*, int, const int32_t*,
                              float*, float*, size_t, int, int, int, int, float, int, void*,
                              int64_t, const long long*, int, void*, const float*) { return false; }
+bool fdec_rk4v4_int8tc_sm75(const float*, Kvq8, Kvq8, int64_t, int, const long long*, int, float*,
+                            int, int, int, float, float*, size_t, void*, bool, float*, int, void*, const float*, int) { return false; }
+bool fdec_qsa_rk4v4_int8tc_sm75(const float*, Kvq8, Kvq8, const int32_t*, int, const int32_t*,
+                                float*, float*, size_t, int, int, int, int, float, int, void*,
+                                int64_t, const long long*, int, void*, const float*) { return false; }
 }  // namespace strata::poly
 
 #endif

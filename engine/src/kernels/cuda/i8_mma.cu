@@ -97,6 +97,14 @@ bool gemm_iq_i8_grouped(int ty, const void* W, size_t mat_bytes, int n_out, int 
         if (ty == 16) return i8m_launch_type<16, 1>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
         if (ty == 17) return i8m_launch_type<17, 1>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
         if (ty == 22) return i8m_launch_type<22, 1>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
+        if (ty == 11) return i8m_launch_type<11, 1>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
+        if (ty == 12) return i8m_launch_type<12, 1>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
+        if (ty == 13) return i8m_launch_type<13, 1>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
+        /* SHALE_V082_Q6K_Q80_SOA_MOE_V3 */
+        if (ty == 14) return i8m_launch_type<14, 1>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
+        if (ty == 8)  return i8m_launch_type<8,  1>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
+        /* SHALE_V082_IQ4XS_SOA_MOE_V1 */
+        if (ty == 23) return i8m_launch_type<23, 1>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
         return false;
     }
     if (soa_mode == 2) {
@@ -105,6 +113,12 @@ bool gemm_iq_i8_grouped(int ty, const void* W, size_t mat_bytes, int n_out, int 
         if (ty == 16) return i8m_launch_type<16, 2>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
         if (ty == 17) return i8m_launch_type<17, 2>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
         if (ty == 22) return i8m_launch_type<22, 2>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
+        if (ty == 11) return i8m_launch_type<11, 2>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
+        if (ty == 12) return i8m_launch_type<12, 2>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
+        if (ty == 13) return i8m_launch_type<13, 2>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
+        if (ty == 14) return i8m_launch_type<14, 2>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
+        if (ty == 8)  return i8m_launch_type<8,  2>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
+        if (ty == 23) return i8m_launch_type<23, 2>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
         return false;
     }
     if (soa_mode == 3) {

@@ -179,7 +179,8 @@ bool native_mmvq_slots_wide();
 // step's routed experts when every one of them is in VRAM): matrix j is table[ids[j]] + offset bytes, times the
 // Q8_1 column x + (j / x_every) * x_stride bytes, into y + j * y_stride floats.  count may pass 8.  False, with
 // nothing launched: there is no kernel for the format (native_mmvq_ids_supported() says so beforehand).
-constexpr std::size_t kMmvqIdsGroupBytes = 1024;
+// SHALE_V08_TP2_PHASE4B_W16: 2048 B accommodates MoeLptGroups128 (1,160 B) for W=9..16 (rr<=128)
+constexpr std::size_t kMmvqIdsGroupBytes = 2048;
 struct MmvqIds {
     const void* const* table;
     const int32_t* ids;
